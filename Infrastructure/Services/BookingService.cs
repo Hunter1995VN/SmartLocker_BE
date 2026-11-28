@@ -53,6 +53,9 @@ public class BookingService : IBookingService
         if (request.StartAt >= request.EndAt)
             return ApiResponse<CreateBookingResponse>.ErrorResponse("Thời gian kết thúc phải lớn hơn thời gian bắt đầu.");
 
+        if (request.StartAt < DateTime.UtcNow.AddMinutes(-2))
+            return ApiResponse<CreateBookingResponse>.ErrorResponse("Thời gian bắt đầu không được ở trong quá khứ. Vui lòng chọn lại giờ hiện tại hoặc trong tương lai.");
+
         var durationHours = (request.EndAt - request.StartAt).TotalHours;
 
         // Check user eligibility (BR-P08: OverdueDebt > 0 → blocked)
@@ -314,8 +317,11 @@ public class BookingService : IBookingService
         {
             var basePayment = b.Payments.FirstOrDefault(p => p.Kind == PaymentKind.BASE && p.Status == PaymentStatus.PAID);
             var confirmedAt = basePayment?.PaidAt ?? b.CreatedAt;
-            var holdExpiresAt = b.Status == BookingStatus.CONFIRMED ? (DateTime?)confirmedAt.AddMinutes(30) : null;
+            var holdStart = b.StartAt > confirmedAt ? b.StartAt : confirmedAt;
+            var holdExpiresAt = b.Status == BookingStatus.CONFIRMED ? (DateTime?)holdStart.AddMinutes(30) : null;
             var duration = Math.Max(1, Math.Round((b.EndAt - b.StartAt).TotalHours, 1));
+            var isAccessOpen = b.Status == BookingStatus.STORED
+                || (b.Status == BookingStatus.CONFIRMED && DateTime.UtcNow >= b.StartAt);
 
             return new BookingListItemDto
             {
@@ -334,7 +340,7 @@ public class BookingService : IBookingService
                 HoldExpiresAt = holdExpiresAt,
                 DurationHours = duration,
                 LockerCode = b.Locker != null ? b.Locker.LockerCode : null,
-                AccessCode = b.Status is BookingStatus.CONFIRMED or BookingStatus.STORED
+                AccessCode = isAccessOpen
                     && b.AccessCredential is { IsActive: true, RevokedAt: null }
                     ? OnlineTicket.GetDisplayPin(b.AccessCredential, _pinProtector) : null,
                 BaseAmount = b.BaseAmount,
@@ -701,7 +707,8 @@ public class BookingService : IBookingService
     {
         var basePayment = booking.Payments.FirstOrDefault(p => p.Kind == PaymentKind.BASE && p.Status == PaymentStatus.PAID);
         var confirmedAt = basePayment?.PaidAt ?? booking.CreatedAt;
-        var holdExpiresAt = booking.Status == BookingStatus.CONFIRMED ? (DateTime?)confirmedAt.AddMinutes(30) : null;
+        var holdStart = booking.StartAt > confirmedAt ? booking.StartAt : confirmedAt;
+        var holdExpiresAt = booking.Status == BookingStatus.CONFIRMED ? (DateTime?)holdStart.AddMinutes(30) : null;
         var duration = Math.Max(1, Math.Round((booking.EndAt - booking.StartAt).TotalHours, 1));
 
         string? pin = null;
@@ -709,7 +716,9 @@ public class BookingService : IBookingService
         DateTime? offlineExpiresAt = null;
         bool isOfflineReady = false;
 
-        var ticketVisible = booking.Status is BookingStatus.CONFIRMED or BookingStatus.STORED
+        var isAccessOpen = booking.Status == BookingStatus.STORED
+            || (booking.Status == BookingStatus.CONFIRMED && DateTime.UtcNow >= booking.StartAt);
+        var ticketVisible = isAccessOpen
             && booking.AccessCredential is { IsActive: true, RevokedAt: null };
         if (ticketVisible)
         {

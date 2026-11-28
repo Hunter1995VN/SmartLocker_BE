@@ -263,5 +263,30 @@ public class KioskTests : IDisposable
         Assert.True(status.Success); Assert.False(status.Data!.Complete); Assert.Equal("CHECK_IN", status.Data.Operation);
     }
 
+    [Fact] public async Task CheckInBeforeScheduledStartAtIsRejectedWithoutUnlock()
+    {
+        booking.StartAt = DateTime.UtcNow.AddMinutes(20);
+        booking.EndAt = booking.StartAt.AddHours(2);
+        await db.SaveChangesAsync();
+
+        var result = await Service.CheckInAsync(Request());
+        Assert.False(result.Success);
+        Assert.Contains("Chưa đến giờ mở tủ", result.Message);
+        Assert.Null(booking.CheckedInAt);
+        mqtt.VerifyNoOtherCalls();
+    }
+
+    [Fact] public async Task EarlyCheckOutBeforeEndAtIsAllowed()
+    {
+        PreparePickup();
+        booking.EndAt = DateTime.UtcNow.AddHours(2);
+        await db.SaveChangesAsync();
+
+        var result = await Service.CheckOutAsync(new() { StationId = booking.StationId, CredentialType = "QR", Payload = booking.AccessCredential!.QrPayload });
+        Assert.True(result.Success);
+        Assert.NotNull(booking.CheckedOutAt);
+        mqtt.Verify(m => m.PublishUnlockCommandAsync(It.IsAny<string>(), locker.Id, locker.LockerCode, It.IsAny<string?>(), It.IsAny<int>()), Times.Once);
+    }
+
     public void Dispose() => db.Dispose();
 }

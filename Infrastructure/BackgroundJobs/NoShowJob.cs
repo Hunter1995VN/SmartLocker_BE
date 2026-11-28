@@ -34,10 +34,11 @@ public class NoShowJob(IServiceScopeFactory scopeFactory, ILogger<NoShowJob> log
                 if (booking == null) return;
                 var confirmedAt = booking.Payments.FirstOrDefault(p => p.Kind == PaymentKind.BASE
                     && p.Status == PaymentStatus.PAID)?.PaidAt ?? booking.CreatedAt;
+                var holdStart = booking.StartAt > confirmedAt ? booking.StartAt : confirmedAt;
                 var minutes = booking.PricingPolicy?.NoShowWindowMinutes > 0
                     ? booking.PricingPolicy.NoShowWindowMinutes : 30;
                 var now = DateTime.UtcNow;
-                if (now <= confirmedAt.AddMinutes(minutes)) return;
+                if (now <= holdStart.AddMinutes(minutes)) return;
                 booking.Status = BookingStatus.NO_SHOW;
                 booking.UpdatedAt = now;
                 if (booking.AccessCredential is { } credential)

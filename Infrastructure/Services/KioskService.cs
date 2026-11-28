@@ -143,12 +143,22 @@ public class KioskService : IKioskService
         if (booking.Station.Status != StationStatus.ACTIVE)
             return ApiResponse<KioskCheckInResponse>.ErrorResponse("Trạm hiện không hoạt động.");
 
-        if (booking.CheckedInAt > DateTime.UtcNow.AddSeconds(-30))
+        var now = DateTime.UtcNow;
+        if (booking.CheckedInAt > now.AddSeconds(-30))
             return ApiResponse<KioskCheckInResponse>.ErrorResponse("Đang chờ thiết bị phản hồi. Không gửi lại lệnh mở tủ.");
         var paidAt = booking.Payments.Where(p => p.Kind == PaymentKind.BASE && p.Status == PaymentStatus.PAID)
             .Select(p => p.PaidAt).Max();
-        if (paidAt == null || DateTime.UtcNow > paidAt.Value.AddMinutes(30))
-            return ApiResponse<KioskCheckInResponse>.ErrorResponse("Đơn chưa thanh toán hoặc đã hết thời gian nhận tủ 30 phút.");
+        if (paidAt == null)
+            return ApiResponse<KioskCheckInResponse>.ErrorResponse("Đơn chưa thanh toán.");
+        if (now < booking.StartAt)
+        {
+            var startVn = booking.StartAt.AddHours(7);
+            return ApiResponse<KioskCheckInResponse>.ErrorResponse(
+                $"Chưa đến giờ mở tủ. Vui lòng quay lại từ {startVn:HH:mm dd/MM/yyyy} để nhận tủ.");
+        }
+        var holdStart = booking.StartAt > paidAt.Value ? booking.StartAt : paidAt.Value;
+        if (now > holdStart.AddMinutes(30))
+            return ApiResponse<KioskCheckInResponse>.ErrorResponse("Đơn đã hết thời gian nhận tủ 30 phút kể từ giờ bắt đầu.");
 
         // Dynamic Allocation (Gán tủ động nếu chưa có)
         Locker? assignedLocker = booking.Locker;

@@ -202,6 +202,10 @@ public class OfflineTicketService : IOfflineTicketService
             || booking.AccessCredential is not { IsActive: true, RevokedAt: null })
             return ApiResponse<OfflineTicketDto>.ErrorResponse("Đơn không có vé đang hoạt động. Không thể cấp lại quyền mở tủ.");
 
+        if (booking.Status == BookingStatus.CONFIRMED && DateTime.UtcNow < booking.StartAt)
+            return ApiResponse<OfflineTicketDto>.ErrorResponse(
+                $"Chưa đến giờ mở tủ. Vé sẽ tự động kích hoạt vào lúc {booking.StartAt.AddHours(7):HH:mm dd/MM/yyyy}.");
+
         var credential = booking.AccessCredential;
         string pin;
         string hmacToken;
