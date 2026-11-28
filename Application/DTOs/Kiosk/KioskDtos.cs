@@ -20,6 +20,7 @@ public class KioskCheckInRequest
     public Guid StationId { get; set; }
     public string CredentialType { get; set; } = "QR"; // "QR" or "ACCESS_CODE"
     public string Payload { get; set; } = string.Empty;
+    public bool ProhibitedItemsAccepted { get; set; }
 }
 
 public class KioskCheckInResponse

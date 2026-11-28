@@ -188,6 +188,19 @@ public class KioskService : IKioskService
         booking.KioskSessionHash = OnlineTicket.HashPin(sessionToken);
         booking.KioskSessionExpiresAt = DateTime.UtcNow.AddMinutes(15);
 
+        if (request.ProhibitedItemsAccepted)
+        {
+            _context.AuditLogs.Add(new AuditLog
+            {
+                UserId = booking.UserId,
+                Action = "KIOSK_PROHIBITED_ITEMS_CONSENT",
+                TargetEntity = "Booking",
+                TargetId = booking.Id.ToString(),
+                Details = $"Traveler confirmed prohibited items commitment (v1.0) at Kiosk check-in (Station {request.StationId}, Locker {assignedLocker.LockerCode}).",
+                CreatedAt = DateTime.UtcNow
+            });
+        }
+
         // Save state
         await _context.SaveChangesAsync();
 
