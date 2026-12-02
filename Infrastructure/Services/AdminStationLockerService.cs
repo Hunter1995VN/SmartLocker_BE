@@ -688,7 +688,14 @@ public class AdminStationLockerService : IAdminStationLockerService
                     UptimeSeconds = dev.UptimeSeconds,
                     LastSeenAt = dev.LastSeenAt,
                     CreatedAt = dev.CreatedAt,
-                    IsProvisioned = true
+                    IsProvisioned = true,
+                    LastBssid = dev.LastBssid,
+                    LastSsid = dev.LastSsid,
+                    LocationName = dev.LocationName,
+                    LocationLatitude = dev.LocationLatitude,
+                    LocationLongitude = dev.LocationLongitude,
+                    LocationUpdatedAt = dev.LocationUpdatedAt,
+                    LocationChangedWhileOffline = dev.LocationChangedWhileOffline
                 });
             }
             else

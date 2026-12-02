@@ -16,6 +16,16 @@ public class IoTDevice
     public short? WifiRssi { get; set; }
     public long? UptimeSeconds { get; set; }
     public DateTime? LastSyncAt { get; set; }
+
+    // Router-based location (last known)
+    public string? LastBssid { get; set; }
+    public string? LastSsid { get; set; }
+    public string? LocationName { get; set; }
+    public decimal? LocationLatitude { get; set; }
+    public decimal? LocationLongitude { get; set; }
+    public DateTime? LocationUpdatedAt { get; set; }
+    /// <summary>True when the device reconnected through a different router than before it went offline.</summary>
+    public bool LocationChangedWhileOffline { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 

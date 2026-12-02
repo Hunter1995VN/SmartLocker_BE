@@ -26,6 +26,7 @@ public class SmartLockerDbContext : DbContext, ISmartLockerDbContext
     public DbSet<BookingExtension> BookingExtensions => Set<BookingExtension>();
     public DbSet<AccessCredential> AccessCredentials => Set<AccessCredential>();
     public DbSet<IoTDevice> IoTDevices => Set<IoTDevice>();
+    public DbSet<WifiAccessPoint> WifiAccessPoints => Set<WifiAccessPoint>();
     public DbSet<SecurityIncident> SecurityIncidents => Set<SecurityIncident>();
     public DbSet<MaintenanceTicket> MaintenanceTickets => Set<MaintenanceTicket>();
     public DbSet<AbandonedPropertyRecord> AbandonedPropertyRecords => Set<AbandonedPropertyRecord>();
