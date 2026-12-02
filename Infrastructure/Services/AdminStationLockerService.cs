@@ -695,7 +695,9 @@ public class AdminStationLockerService : IAdminStationLockerService
                     LocationLatitude = dev.LocationLatitude,
                     LocationLongitude = dev.LocationLongitude,
                     LocationUpdatedAt = dev.LocationUpdatedAt,
-                    LocationChangedWhileOffline = dev.LocationChangedWhileOffline
+                    LocationChangedWhileOffline = dev.LocationChangedWhileOffline,
+                    LocationSource = dev.LocationSource,
+                    LocationAccuracyMeters = dev.LocationAccuracyMeters
                 });
             }
             else

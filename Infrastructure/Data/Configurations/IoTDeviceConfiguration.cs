@@ -23,6 +23,7 @@ public class IoTDeviceConfiguration : IEntityTypeConfiguration<IoTDevice>
         builder.Property(x => x.LocationName).HasMaxLength(200);
         builder.Property(x => x.LocationLatitude).HasPrecision(9, 6);
         builder.Property(x => x.LocationLongitude).HasPrecision(9, 6);
+        builder.Property(x => x.LocationSource).HasMaxLength(10);
 
         builder.HasOne(x => x.Station)
             .WithMany()

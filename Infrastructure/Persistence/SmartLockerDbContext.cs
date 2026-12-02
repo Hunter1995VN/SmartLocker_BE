@@ -168,6 +168,7 @@ public class SmartLockerDbContext : DbContext, ISmartLockerDbContext
             entity.Property(d => d.LocationName).HasMaxLength(200);
             entity.Property(d => d.LocationLatitude).HasPrecision(9, 6);
             entity.Property(d => d.LocationLongitude).HasPrecision(9, 6);
+            entity.Property(d => d.LocationSource).HasMaxLength(10);
 
             entity.HasOne(d => d.Station)
                 .WithMany()
