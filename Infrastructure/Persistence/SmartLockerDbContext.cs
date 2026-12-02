@@ -28,6 +28,7 @@ public class SmartLockerDbContext : DbContext, ISmartLockerDbContext
     public DbSet<BookingExtension> BookingExtensions => Set<BookingExtension>();
     public DbSet<AccessCredential> AccessCredentials => Set<AccessCredential>();
     public DbSet<IoTDevice> IoTDevices => Set<IoTDevice>();
+    public DbSet<WifiAccessPoint> WifiAccessPoints => Set<WifiAccessPoint>();
     public DbSet<SecurityIncident> SecurityIncidents => Set<SecurityIncident>();
     public DbSet<MaintenanceTicket> MaintenanceTickets => Set<MaintenanceTicket>();
     public DbSet<AbandonedPropertyRecord> AbandonedPropertyRecords => Set<AbandonedPropertyRecord>();
@@ -43,6 +44,7 @@ public class SmartLockerDbContext : DbContext, ISmartLockerDbContext
         modelBuilder.ApplyConfiguration(new Infrastructure.Data.Configurations.StationReviewReportConfiguration());
         modelBuilder.ApplyConfiguration(new Infrastructure.Data.Configurations.LostItemReportConfiguration());
         modelBuilder.ApplyConfiguration(new Infrastructure.Data.Configurations.NotificationConfiguration());
+        modelBuilder.ApplyConfiguration(new Infrastructure.Data.Configurations.WifiAccessPointConfiguration());
 
         // === Ánh xạ bảng Users ===
         modelBuilder.Entity<User>(entity =>
@@ -161,6 +163,11 @@ public class SmartLockerDbContext : DbContext, ISmartLockerDbContext
             entity.Property(d => d.Id).HasDefaultValueSql("newsequentialid()");
             entity.Property(d => d.DeviceCode).IsRequired().HasMaxLength(50);
             entity.Property(d => d.ConnectivityStatus).HasMaxLength(10);
+            entity.Property(d => d.LastBssid).HasMaxLength(17);
+            entity.Property(d => d.LastSsid).HasMaxLength(64);
+            entity.Property(d => d.LocationName).HasMaxLength(200);
+            entity.Property(d => d.LocationLatitude).HasPrecision(9, 6);
+            entity.Property(d => d.LocationLongitude).HasPrecision(9, 6);
 
             entity.HasOne(d => d.Station)
                 .WithMany()

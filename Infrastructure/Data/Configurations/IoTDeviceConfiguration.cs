@@ -18,6 +18,11 @@ public class IoTDeviceConfiguration : IEntityTypeConfiguration<IoTDevice>
         builder.Property(x => x.MqttClientId).HasMaxLength(100);
         builder.Property(x => x.FirmwareVersion).HasMaxLength(50);
         builder.Property(x => x.ConnectivityStatus).HasMaxLength(10).HasDefaultValue("ONLINE");
+        builder.Property(x => x.LastBssid).HasMaxLength(17);
+        builder.Property(x => x.LastSsid).HasMaxLength(64);
+        builder.Property(x => x.LocationName).HasMaxLength(200);
+        builder.Property(x => x.LocationLatitude).HasPrecision(9, 6);
+        builder.Property(x => x.LocationLongitude).HasPrecision(9, 6);
 
         builder.HasOne(x => x.Station)
             .WithMany()

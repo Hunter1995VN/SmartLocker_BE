@@ -55,7 +55,7 @@ const unsigned long UNLOCK_TIME_MS = 500; // Xung kích mở khóa 500ms
 const int DOOR_CLOSED_LEVEL = LOW;         // Chạm GND = Cửa Đóng, Nhả = Cửa Mở
 const unsigned long DEBOUNCE_MS = 40;
 
-int activeLock = -1;
+volatile int activeLock = -1; // đọc/ghi từ cả core 0 (MQTT task) và core 1 (loop)
 unsigned long relayStartedAt = 0;
 int doorStableStates[LOCK_COUNT];
 int doorLastReadings[LOCK_COUNT];
@@ -76,7 +76,6 @@ volatile bool rebootRequested = false;
 // Khai báo hàm nguyên mẫu
 void startUnlock(int index);
 void updateMqttDoor(int index, bool closed);
-void writeRelay(int index, bool turnOn);
 
 // ------------------------------------------------------------------------------
 // 4. TIỆN ÍCH PHÂN TÍCH JSON ĐƠN GIẢN
@@ -212,6 +211,7 @@ void telemetryTask(void*) {
   uint32_t lastWifiAttempt = millis();
   uint32_t lastMqttAttempt = millis() - 5000;
   uint32_t lastHeartbeat = 0;
+  String lastSentBssid = "";   // router đã báo cho backend lần gần nhất
   uint32_t lastNotice = millis() - 10000;
   uint32_t sentRevisions[3] = { 0, 0, 0 };
   bool initialPublishDone[3] = { false, false, false };
@@ -279,14 +279,43 @@ void telemetryTask(void*) {
       Serial.println("\n[SELF-TEST] Starting hardware self-test routine...");
       uint32_t testStart = millis();
 
-      // Kích tuần tự từng rơ-le S -> M -> L (điều khiển trực tiếp, không bị xung đột activeLock)
+      // Kích tuần tự từng relay: chờ relay trước ngắt xong rồi mới kích relay kế tiếp.
+      // (startUnlock chỉ cho 1 relay chạy tại một thời điểm, xung dài UNLOCK_TIME_MS;
+      //  gọi dồn dập sẽ bị BUSY và bỏ qua ngăn M.)
+      const char* relayResult[3] = { "FAIL", "FAIL", "FAIL" };
+      bool allRelaysOk = true;
+
       for (int i = 0; i < 3; i++) {
-        Serial.printf("[SELF-TEST] Cycling relay %s (GPIO %d)...\n", LOCKER_CODES[i], RELAY_PINS[i]);
-        writeRelay(i, true);
-        vTaskDelay(pdMS_TO_TICKS(300));
-        writeRelay(i, false);
-        vTaskDelay(pdMS_TO_TICKS(200));
+        Serial.printf("[SELF-TEST] Cycling relay %s...\n", LOCKER_CODES[i]);
+
+        // 1. Chờ relay đang chạy (nếu có, ví dụ lệnh UNLOCK đồng thời) ngắt xong
+        uint32_t waitStart = millis();
+        while (activeLock >= 0 && millis() - waitStart < 1500) {
+          vTaskDelay(pdMS_TO_TICKS(10));
+        }
+
+        // 2. Kích relay và kiểm tra nó thật sự được nhận (activeLock == i)
+        if (activeLock < 0 && unlockCb) {
+          unlockCb(i);
+          if (activeLock == i) {
+            relayResult[i] = "OK";
+          }
+          // 3. Chờ hết xung rồi mới sang ngăn tiếp theo
+          waitStart = millis();
+          while (activeLock >= 0 && millis() - waitStart < UNLOCK_TIME_MS + 500) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+          }
+          vTaskDelay(pdMS_TO_TICKS(150));
+        }
+
+        if (strcmp(relayResult[i], "OK") != 0) {
+          allRelaysOk = false;
+          Serial.printf("[SELF-TEST] Relay %s FAIL (khong kich duoc, relay dang ban)\n", LOCKER_CODES[i]);
+        }
       }
+
+      // Đợi cửa ổn định (debounce) sau các lần mở khóa trước khi đọc trạng thái
+      vTaskDelay(pdMS_TO_TICKS(300));
 
       uint32_t duration = millis() - testStart;
       bool sClosed, mClosed, lClosed;
@@ -296,16 +325,17 @@ void telemetryTask(void*) {
       lClosed = doorStates[2];
       portEXIT_CRITICAL(&stateMux);
 
-      char diagPayload[384];
+      char diagPayload[448];
       char diagTopic[128];
       snprintf(diagTopic, sizeof(diagTopic), "smartlocker/devices/%s/diagnostics", DEVICE_CODE);
 
       snprintf(diagPayload, sizeof(diagPayload),
-        "{\"schemaVersion\":1,\"deviceCode\":\"%s\",\"status\":\"HEALTHY\","
-        "\"durationMs\":%u,\"relays\":{\"S\":\"OK\",\"M\":\"OK\",\"L\":\"OK\"},"
+        "{\"schemaVersion\":1,\"deviceCode\":\"%s\",\"status\":\"%s\","
+        "\"durationMs\":%u,\"relays\":{\"S\":\"%s\",\"M\":\"%s\",\"L\":\"%s\"},"
         "\"doors\":{\"S\":\"%s\",\"M\":\"%s\",\"L\":\"%s\"},"
         "\"wifiRssi\":%d,\"freeHeapBytes\":%u,\"uptimeSeconds\":%lu}",
-        DEVICE_CODE, duration,
+        DEVICE_CODE, allRelaysOk ? "HEALTHY" : "DEGRADED", duration,
+        relayResult[0], relayResult[1], relayResult[2],
         sClosed ? "CLOSED" : "OPEN",
         mClosed ? "CLOSED" : "OPEN",
         lClosed ? "CLOSED" : "OPEN",
@@ -368,19 +398,31 @@ void telemetryTask(void*) {
       }
     }
 
-    // 5. Heartbeat định kỳ mỗi 30 giây
-    if (now - lastHeartbeat >= 30000) {
-      char hbPayload[256];
+    // 5. Heartbeat định kỳ mỗi 30 giây, kèm router đang kết nối (BSSID/SSID) để backend định vị tủ.
+    //    Đổi router (roaming/kết nối lại) thì gửi ngay, không đợi hết 30 giây.
+    const String bssidNow = WiFi.BSSIDstr();
+    const bool routerChanged = bssidNow != lastSentBssid;
+    if (routerChanged || now - lastHeartbeat >= 30000) {
+      // SSID chứa " hoặc \ sẽ làm hỏng JSON -> bỏ qua SSID trong trường hợp đó (BSSID mới là khóa định vị).
+      String ssidNow = WiFi.SSID();
+      if (ssidNow.indexOf('"') >= 0 || ssidNow.indexOf('\\') >= 0) ssidNow = "";
+
+      char hbPayload[352];
       snprintf(hbPayload, sizeof(hbPayload),
         "{\"deviceCode\":\"%s\",\"status\":\"ONLINE\",\"uptime\":%lu,\"rssi\":%d,"
+        "\"bssid\":\"%s\",\"ssid\":\"%s\","
         "\"doorS\":\"%s\",\"doorM\":\"%s\",\"doorL\":\"%s\"}",
         DEVICE_CODE, (unsigned long)(now / 1000), WiFi.RSSI(),
+        bssidNow.c_str(), ssidNow.c_str(),
         doorStates[0] ? "CLOSED" : "OPEN",
         doorStates[1] ? "CLOSED" : "OPEN",
         doorStates[2] ? "CLOSED" : "OPEN");
 
-      mqtt.publish(heartbeatTopic, hbPayload, false);
-      Serial.printf("[HEARTBEAT] Sent status ONLINE, uptime=%lus\n", (unsigned long)(now / 1000));
+      if (mqtt.publish(heartbeatTopic, hbPayload, false)) {
+        Serial.printf("[HEARTBEAT] Sent status ONLINE, uptime=%lus, router=%s (%s)\n",
+          (unsigned long)(now / 1000), bssidNow.c_str(), ssidNow.c_str());
+        lastSentBssid = bssidNow;
+      }
       lastHeartbeat = now;
     }
 

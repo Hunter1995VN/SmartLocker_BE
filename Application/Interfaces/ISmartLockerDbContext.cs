@@ -20,6 +20,7 @@ public interface ISmartLockerDbContext
     DbSet<BookingExtension> BookingExtensions { get; }
     DbSet<AccessCredential> AccessCredentials { get; }
     DbSet<IoTDevice> IoTDevices { get; }
+    DbSet<WifiAccessPoint> WifiAccessPoints { get; }
     DbSet<SecurityIncident> SecurityIncidents { get; }
     DbSet<MaintenanceTicket> MaintenanceTickets { get; }
     DbSet<AbandonedPropertyRecord> AbandonedPropertyRecords { get; }

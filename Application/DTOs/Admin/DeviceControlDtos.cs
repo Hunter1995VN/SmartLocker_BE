@@ -38,4 +38,13 @@ public class IoTDeviceDto
     public DateTime? LastSeenAt { get; set; }
     public DateTime CreatedAt { get; set; }
     public bool IsProvisioned { get; set; } = true;
+
+    // Router-based location (last known; stale when ConnectivityStatus is OFFLINE)
+    public string? LastBssid { get; set; }
+    public string? LastSsid { get; set; }
+    public string? LocationName { get; set; }
+    public decimal? LocationLatitude { get; set; }
+    public decimal? LocationLongitude { get; set; }
+    public DateTime? LocationUpdatedAt { get; set; }
+    public bool LocationChangedWhileOffline { get; set; }
 }
