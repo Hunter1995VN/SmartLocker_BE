@@ -47,4 +47,6 @@ public class IoTDeviceDto
     public decimal? LocationLongitude { get; set; }
     public DateTime? LocationUpdatedAt { get; set; }
     public bool LocationChangedWhileOffline { get; set; }
+    public string? LocationSource { get; set; }
+    public int? LocationAccuracyMeters { get; set; }
 }

@@ -212,6 +212,10 @@ void telemetryTask(void*) {
   uint32_t lastMqttAttempt = millis() - 5000;
   uint32_t lastHeartbeat = 0;
   String lastSentBssid = "";   // router đã báo cho backend lần gần nhất
+  String lastScannedBssid = ""; // router đã quét WiFi xung quanh (chỉ quét khi đổi router)
+  String scanJson = "";         // danh sách AP quét được, dạng {"m":"..","r":-60},...
+  bool scanPending = false;     // đang quét không đồng bộ
+  bool scanReady = false;       // có kết quả quét chờ gửi kèm heartbeat
   uint32_t lastNotice = millis() - 10000;
   uint32_t sentRevisions[3] = { 0, 0, 0 };
   bool initialPublishDone[3] = { false, false, false };
@@ -402,26 +406,55 @@ void telemetryTask(void*) {
     //    Đổi router (roaming/kết nối lại) thì gửi ngay, không đợi hết 30 giây.
     const String bssidNow = WiFi.BSSIDstr();
     const bool routerChanged = bssidNow != lastSentBssid;
-    if (routerChanged || now - lastHeartbeat >= 30000) {
+
+    // Quét WiFi xung quanh (không chặn) mỗi khi đổi router/khởi động; kết quả gửi kèm để backend tự định vị.
+    if (routerChanged && !scanPending && bssidNow != lastScannedBssid) {
+      WiFi.scanNetworks(true, false, false, 300);   // async, bỏ qua mạng ẩn, 300 ms/kênh
+      scanPending = true;
+      lastScannedBssid = bssidNow;
+    }
+    if (scanPending) {
+      const int found = WiFi.scanComplete();
+      if (found >= 0) {
+        // Kết quả đã sắp xếp theo RSSI giảm dần: lấy tối đa 5 AP mạnh nhất.
+        scanJson = "";
+        int taken = 0;
+        for (int i = 0; i < found && taken < 5; i++) {
+          if (taken > 0) scanJson += ",";
+          scanJson += "{\"m\":\"" + WiFi.BSSIDstr(i) + "\",\"r\":" + String(WiFi.RSSI(i)) + "}";
+          taken++;
+        }
+        WiFi.scanDelete();
+        scanPending = false;
+        scanReady = taken >= 2;   // dịch vụ định vị cần tối thiểu 2 AP
+        Serial.printf("[SCAN] %d WiFi found, sending %d for auto-location\n", found, taken);
+      } else if (found == WIFI_SCAN_FAILED) {
+        scanPending = false;
+      }
+    }
+
+    if (routerChanged || scanReady || now - lastHeartbeat >= 30000) {
       // SSID chứa " hoặc \ sẽ làm hỏng JSON -> bỏ qua SSID trong trường hợp đó (BSSID mới là khóa định vị).
       String ssidNow = WiFi.SSID();
       if (ssidNow.indexOf('"') >= 0 || ssidNow.indexOf('\\') >= 0) ssidNow = "";
 
-      char hbPayload[352];
+      char hbPayload[640];
       snprintf(hbPayload, sizeof(hbPayload),
         "{\"deviceCode\":\"%s\",\"status\":\"ONLINE\",\"uptime\":%lu,\"rssi\":%d,"
-        "\"bssid\":\"%s\",\"ssid\":\"%s\","
+        "\"bssid\":\"%s\",\"ssid\":\"%s\"%s%s%s,"
         "\"doorS\":\"%s\",\"doorM\":\"%s\",\"doorL\":\"%s\"}",
         DEVICE_CODE, (unsigned long)(now / 1000), WiFi.RSSI(),
         bssidNow.c_str(), ssidNow.c_str(),
+        scanReady ? ",\"aps\":[" : "", scanReady ? scanJson.c_str() : "", scanReady ? "]" : "",
         doorStates[0] ? "CLOSED" : "OPEN",
         doorStates[1] ? "CLOSED" : "OPEN",
         doorStates[2] ? "CLOSED" : "OPEN");
 
       if (mqtt.publish(heartbeatTopic, hbPayload, false)) {
-        Serial.printf("[HEARTBEAT] Sent status ONLINE, uptime=%lus, router=%s (%s)\n",
-          (unsigned long)(now / 1000), bssidNow.c_str(), ssidNow.c_str());
+        Serial.printf("[HEARTBEAT] Sent status ONLINE, uptime=%lus, router=%s (%s)%s\n",
+          (unsigned long)(now / 1000), bssidNow.c_str(), ssidNow.c_str(), scanReady ? " +scan" : "");
         lastSentBssid = bssidNow;
+        if (scanReady) { scanReady = false; scanJson = ""; }   // chỉ gửi danh sách quét một lần
       }
       lastHeartbeat = now;
     }

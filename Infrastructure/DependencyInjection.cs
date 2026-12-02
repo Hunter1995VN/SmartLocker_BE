@@ -17,6 +17,8 @@ public static class DependencyInjection
     public static IServiceCollection AddInfrastructure(this IServiceCollection services, IConfiguration config)
     {
         services.Configure<Infrastructure.Mqtt.MqttOptions>(config.GetSection("Mqtt"));
+        services.Configure<GeolocationOptions>(config.GetSection("Geolocation"));
+        services.AddHttpClient<IWifiGeolocationService, WifiGeolocationService>(c => c.Timeout = TimeSpan.FromSeconds(5));
         services.AddSingleton<Infrastructure.Mqtt.MqttConnectionStatus>();
         services.AddSingleton<IMqttPublishService, Infrastructure.Mqtt.MqttPublishService>();
         services.AddScoped<IKioskService, KioskService>();

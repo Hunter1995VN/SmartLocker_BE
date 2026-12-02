@@ -26,6 +26,10 @@ public class IoTDevice
     public DateTime? LocationUpdatedAt { get; set; }
     /// <summary>True when the device reconnected through a different router than before it went offline.</summary>
     public bool LocationChangedWhileOffline { get; set; }
+    /// <summary>"ROUTER" (router registered by an admin) or "AUTO" (estimated from nearby Wi-Fi access points).</summary>
+    public string? LocationSource { get; set; }
+    /// <summary>Estimated accuracy radius in metres (AUTO only).</summary>
+    public int? LocationAccuracyMeters { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 

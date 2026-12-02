@@ -5,13 +5,16 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 namespace Infrastructure.Mqtt;
 
-public sealed class HeartbeatEventHandler(ISmartLockerDbContext db, ILockerNotificationService notifications, ILogger<HeartbeatEventHandler>? logger = null)
+public sealed class HeartbeatEventHandler(ISmartLockerDbContext db, ILockerNotificationService notifications,
+    ILogger<HeartbeatEventHandler>? logger = null, IWifiGeolocationService? geolocation = null)
 {
+    private const int MaxScanAps = 8;
     public async Task HandleAsync(string topic, string payload, bool retained, CancellationToken ct)
     {
         if (retained || payload.Length > 4096) return;
         string code; long uptime; short rssi;
         string? bssid = null, ssid = null;
+        var scan = new List<WifiScanAp>();
         var doors = new Dictionary<LockerSize, string>();
         try
         {
@@ -30,6 +33,13 @@ public sealed class HeartbeatEventHandler(ISmartLockerDbContext db, ILockerNotif
                 bssid = NormalizeBssid(b.GetString());
             if (root.TryGetProperty("ssid", out var s) && s.ValueKind == JsonValueKind.String)
                 ssid = s.GetString() is { Length: > 0 and <= 64 } v ? v : null;
+            // Optional: access points the ESP32 scanned around itself, strongest first -> automatic location.
+            if (root.TryGetProperty("aps", out var aps) && aps.ValueKind == JsonValueKind.Array)
+                foreach (var item in aps.EnumerateArray().Take(MaxScanAps))
+                    if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("m", out var m) && m.ValueKind == JsonValueKind.String
+                        && item.TryGetProperty("r", out var r) && r.TryGetInt32(out var dbm) && dbm is >= -127 and <= 0
+                        && NormalizeBssid(m.GetString()) is { } mac && scan.All(x => x.Bssid != mac))
+                        scan.Add(new WifiScanAp(mac, dbm));
         }
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException) { return; }
         var device = await db.IoTDevices.SingleOrDefaultAsync(x => x.DeviceCode == code, ct);
@@ -37,7 +47,8 @@ public sealed class HeartbeatEventHandler(ISmartLockerDbContext db, ILockerNotif
         var now = DateTime.UtcNow;
         var changed = device.ConnectivityStatus != "ONLINE" || device.LastSeenAt == null || device.LastSeenAt < now.AddSeconds(-60);
         var wasOffline = changed && device.LastSeenAt != null;
-        var locationChanged = await UpdateRouterLocationAsync(device, bssid, ssid, wasOffline, now, ct);
+        var locationChanged = await UpdateRouterLocationAsync(device, bssid, ssid, scan, wasOffline, now, ct);
+        locationChanged |= await FollowDeviceLocationAsync(device, ct);
         device.ConnectivityStatus = "ONLINE";
         device.LastSeenAt = now;
         device.UpdatedAt = now;
@@ -84,25 +95,104 @@ public sealed class HeartbeatEventHandler(ISmartLockerDbContext db, ILockerNotif
 
     /// <summary>Resolve the router to a registered place. Returns true when the device's place changed.</summary>
     private async Task<bool> UpdateRouterLocationAsync(Domain.Entities.IoTDevice device, string? bssid, string? ssid,
-        bool wasOffline, DateTime now, CancellationToken ct)
+        IReadOnlyList<WifiScanAp> scan, bool wasOffline, DateTime now, CancellationToken ct)
     {
         if (bssid == null) return false; // old firmware: keep whatever was known
         var previous = device.LastBssid;
         var moved = previous != null && previous != bssid;
         device.LastSsid = ssid;
         if (wasOffline) device.LocationChangedWhileOffline = moved; // reconnected via a different router
-        var ap = await db.WifiAccessPoints.AsNoTracking().FirstOrDefaultAsync(x => x.Bssid == bssid, ct);
-        var placeChanged = previous != bssid || device.LocationName != ap?.Name
-            || device.LocationLatitude != ap?.Latitude || device.LocationLongitude != ap?.Longitude;
         device.LastBssid = bssid;
-        device.LocationName = ap?.Name;            // null => unregistered router, place unknown
-        device.LocationLatitude = ap?.Latitude;
-        device.LocationLongitude = ap?.Longitude;
-        if (placeChanged || ap != null) device.LocationUpdatedAt = now;
-        // The router is registered at a station: the lockers now belong to (and can be booked at) that station.
-        var stationMoved = ap?.StationId is { } target && target != device.StationId
-            && await MoveToStationAsync(device, target, now, ct);
-        return placeChanged || stationMoved;
+
+        // 1) A router an admin registered always wins (manual override).
+        var ap = await db.WifiAccessPoints.AsNoTracking().FirstOrDefaultAsync(x => x.Bssid == bssid, ct);
+        if (ap != null)
+        {
+            var changedPlace = device.LocationSource != "ROUTER" || device.LocationName != ap.Name
+                || device.LocationLatitude != ap.Latitude || device.LocationLongitude != ap.Longitude;
+            device.LocationName = ap.Name;
+            device.LocationLatitude = ap.Latitude;
+            device.LocationLongitude = ap.Longitude;
+            device.LocationSource = "ROUTER";
+            device.LocationAccuracyMeters = null;
+            device.LocationUpdatedAt = now;
+            var movedToStation = ap.StationId is { } target && target != device.StationId
+                && await MoveToStationAsync(device, target, now, ct);
+            return changedPlace || movedToStation;
+        }
+
+        // 2) Unregistered router: estimate the position from the access points around the locker.
+        //    Only when the firmware sent a scan (after boot / router change), never on every heartbeat.
+        if (scan.Count >= 2 && geolocation != null)
+        {
+            var fix = await geolocation.LocateAsync(scan, ct);
+            if (fix != null)
+            {
+                device.LocationName = "Tự động theo WiFi";
+                device.LocationLatitude = fix.Latitude;
+                device.LocationLongitude = fix.Longitude;
+                device.LocationSource = "AUTO";
+                device.LocationAccuracyMeters = fix.AccuracyMeters;
+                device.LocationUpdatedAt = now;
+                // At (or next to) a fixed station: lockers belong to that station and become bookable there.
+                // A mobile station follows the device instead, so the device never jumps to a nearby fixed one.
+                var onMobileStation = await db.Stations.AnyAsync(s => s.Id == device.StationId && s.IsMobile, ct);
+                var nearest = onMobileStation ? null : await NearestStationAsync(fix, geolocation.StationRadiusMeters, ct);
+                if (nearest is { } stationId && stationId != device.StationId)
+                    await MoveToStationAsync(device, stationId, now, ct);
+                return true;
+            }
+        }
+
+        // 3) No way to place the router: when it changed, the old position is no longer valid.
+        if (moved || device.LocationSource == "ROUTER")
+        {
+            device.LocationName = null; device.LocationLatitude = null; device.LocationLongitude = null;
+            device.LocationSource = null; device.LocationAccuracyMeters = null;
+            device.LocationUpdatedAt = now;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// A mobile station takes the device's current coordinates, so the map pin and distances follow the lockers.
+    /// Returns true when the station moved.
+    /// </summary>
+    private async Task<bool> FollowDeviceLocationAsync(Domain.Entities.IoTDevice device, CancellationToken ct)
+    {
+        if (device.LocationLatitude is not { } lat || device.LocationLongitude is not { } lng) return false;
+        var station = await db.Stations.FirstOrDefaultAsync(s => s.Id == device.StationId && s.IsMobile, ct);
+        if (station == null || (station.Latitude == lat && station.Longitude == lng)) return false;
+        station.Latitude = lat;
+        station.Longitude = lng;
+        station.UpdatedAt = DateTime.UtcNow;
+        return true;
+    }
+
+    /// <summary>Closest active station within <paramref name="radiusMeters"/> of the fix, else null.</summary>
+    private async Task<Guid?> NearestStationAsync(GeoFix fix, int radiusMeters, CancellationToken ct)
+    {
+        var stations = await db.Stations.AsNoTracking()
+            .Where(s => s.Status == StationStatus.ACTIVE || s.Status == StationStatus.MAINTENANCE)
+            .Select(s => new { s.Id, s.Latitude, s.Longitude }).ToListAsync(ct);
+        Guid? best = null; var bestMeters = double.MaxValue;
+        foreach (var s in stations)
+        {
+            var meters = DistanceMeters((double)fix.Latitude, (double)fix.Longitude, (double)s.Latitude, (double)s.Longitude);
+            if (meters <= radiusMeters && meters < bestMeters) { best = s.Id; bestMeters = meters; }
+        }
+        return best;
+    }
+
+    private static double DistanceMeters(double lat1, double lon1, double lat2, double lon2)
+    {
+        const double earthRadius = 6371000.0;
+        var dLat = (lat2 - lat1) * Math.PI / 180.0;
+        var dLon = (lon2 - lon1) * Math.PI / 180.0;
+        var a = Math.Sin(dLat / 2) * Math.Sin(dLat / 2)
+            + Math.Cos(lat1 * Math.PI / 180.0) * Math.Cos(lat2 * Math.PI / 180.0) * Math.Sin(dLon / 2) * Math.Sin(dLon / 2);
+        return earthRadius * 2 * Math.Atan2(Math.Sqrt(a), Math.Sqrt(1 - a));
     }
 
     /// <summary>
