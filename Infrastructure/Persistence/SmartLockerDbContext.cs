@@ -100,6 +100,7 @@ public class SmartLockerDbContext : DbContext, ISmartLockerDbContext
             entity.Property(s => s.Address).IsRequired().HasMaxLength(255);
             entity.Property(s => s.Latitude).HasColumnType("decimal(10,8)");
             entity.Property(s => s.Longitude).HasColumnType("decimal(11,8)");
+            entity.Property(s => s.IsMobile).HasDefaultValue(false);
             entity.Property(s => s.Status)
                 .HasConversion(v => v.ToString(), v => Enum.Parse<StationStatus>(v, true));
         });

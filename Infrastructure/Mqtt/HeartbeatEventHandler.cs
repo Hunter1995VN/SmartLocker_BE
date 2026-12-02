@@ -48,6 +48,7 @@ public sealed class HeartbeatEventHandler(ISmartLockerDbContext db, ILockerNotif
         var changed = device.ConnectivityStatus != "ONLINE" || device.LastSeenAt == null || device.LastSeenAt < now.AddSeconds(-60);
         var wasOffline = changed && device.LastSeenAt != null;
         var locationChanged = await UpdateRouterLocationAsync(device, bssid, ssid, scan, wasOffline, now, ct);
+        locationChanged |= await FollowDeviceLocationAsync(device, ct);
         device.ConnectivityStatus = "ONLINE";
         device.LastSeenAt = now;
         device.UpdatedAt = now;
@@ -133,8 +134,10 @@ public sealed class HeartbeatEventHandler(ISmartLockerDbContext db, ILockerNotif
                 device.LocationSource = "AUTO";
                 device.LocationAccuracyMeters = fix.AccuracyMeters;
                 device.LocationUpdatedAt = now;
-                // At (or next to) a station: lockers belong to that station and become bookable there.
-                var nearest = await NearestStationAsync(fix, geolocation.StationRadiusMeters, ct);
+                // At (or next to) a fixed station: lockers belong to that station and become bookable there.
+                // A mobile station follows the device instead, so the device never jumps to a nearby fixed one.
+                var onMobileStation = await db.Stations.AnyAsync(s => s.Id == device.StationId && s.IsMobile, ct);
+                var nearest = onMobileStation ? null : await NearestStationAsync(fix, geolocation.StationRadiusMeters, ct);
                 if (nearest is { } stationId && stationId != device.StationId)
                     await MoveToStationAsync(device, stationId, now, ct);
                 return true;
@@ -150,6 +153,21 @@ public sealed class HeartbeatEventHandler(ISmartLockerDbContext db, ILockerNotif
             return true;
         }
         return false;
+    }
+
+    /// <summary>
+    /// A mobile station takes the device's current coordinates, so the map pin and distances follow the lockers.
+    /// Returns true when the station moved.
+    /// </summary>
+    private async Task<bool> FollowDeviceLocationAsync(Domain.Entities.IoTDevice device, CancellationToken ct)
+    {
+        if (device.LocationLatitude is not { } lat || device.LocationLongitude is not { } lng) return false;
+        var station = await db.Stations.FirstOrDefaultAsync(s => s.Id == device.StationId && s.IsMobile, ct);
+        if (station == null || (station.Latitude == lat && station.Longitude == lng)) return false;
+        station.Latitude = lat;
+        station.Longitude = lng;
+        station.UpdatedAt = DateTime.UtcNow;
+        return true;
     }
 
     /// <summary>Closest active station within <paramref name="radiusMeters"/> of the fix, else null.</summary>

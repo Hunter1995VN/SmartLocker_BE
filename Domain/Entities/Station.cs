@@ -17,6 +17,11 @@ public class Station
     public short TotalM { get; set; }
     public short TotalL { get; set; }
     public string? ContactPhone { get; set; }
+    /// <summary>
+    /// Mobile station: its coordinates follow the current location of its IoT device
+    /// (automatic Wi-Fi location or registered router), so customers always see where the lockers are now.
+    /// </summary>
+    public bool IsMobile { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime UpdatedAt { get; set; }
 
