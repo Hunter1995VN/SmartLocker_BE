@@ -10,6 +10,7 @@ public class ChatSupportRequest
 {
     public string Message { get; set; } = string.Empty;
     public List<ChatMessageDto>? History { get; set; }
+    public string? Language { get; set; }
 }
 
 public class ChatSupportResponse
