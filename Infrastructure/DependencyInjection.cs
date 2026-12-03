@@ -48,7 +48,7 @@ public static class DependencyInjection
         services.AddScoped<Application.Interfaces.IPickupDelegationNotifier, EmailPickupDelegationNotifier>();
         services.AddSingleton<IJwtTokenService, JwtTokenService>();
         services.AddHttpClient<IGoogleAuthService, GoogleAuthService>();
-        services.AddHttpClient<IUserAlertService, UserAlertService>();
+        services.AddScoped<IUserAlertService, UserAlertService>();
         services.AddScoped<IUserProfileService, UserProfileService>();
 
         // 4. Đăng ký các service Admin (Phân hệ Quản trị Vận hành, Khuyến mại & Đối soát)

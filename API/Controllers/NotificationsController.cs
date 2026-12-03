@@ -96,7 +96,8 @@ public class NotificationsController : ControllerBase
         if (userId == Guid.Empty)
             return Unauthorized(ApiResponse<NotificationPreferenceDto>.ErrorResponse("Vui lòng đăng nhập"));
 
-        // Đảm bảo ít nhất 1 kênh nhận thông báo bảo mật (Email/SMS/WebPush) được bật cho cảnh báo quá hạn
+        // SMS channel is disabled; keep Email/WebPush only
+        request.EnableSms = false;
         request.OverduePenaltyAlert = true;
         request.UpdatedAt = DateTime.UtcNow;
 
