@@ -163,7 +163,7 @@ public class NotificationsController : ControllerBase
             .ToListAsync();
 
         var existingKeys = await _db.Notifications.AsNoTracking()
-            .Where(n => n.UserId == userId && n.BookingId != null)
+            .Where(n => n.UserId == userId && n.Channel == "PUSH" && n.BookingId != null)
             .Select(n => new { n.BookingId, n.NotificationType })
             .ToListAsync();
 
@@ -208,7 +208,7 @@ public class NotificationsController : ControllerBase
         }
 
         // Nếu tài khoản chưa từng có thông báo nào, thêm thông báo chào mừng / kích hoạt kênh thông báo
-        var hasAnyNotification = newlyAdded || await _db.Notifications.AsNoTracking().AnyAsync(n => n.UserId == userId);
+        var hasAnyNotification = newlyAdded || await _db.Notifications.AsNoTracking().AnyAsync(n => n.UserId == userId && n.Channel == "PUSH");
         if (!hasAnyNotification)
         {
             _db.Notifications.Add(new Notification
@@ -233,7 +233,7 @@ public class NotificationsController : ControllerBase
         }
 
         var rows = await _db.Notifications.AsNoTracking()
-            .Where(n => n.UserId == userId)
+            .Where(n => n.UserId == userId && n.Channel == "PUSH")
             .OrderByDescending(n => n.CreatedAt)
             .Take(30)
             .ToListAsync();
@@ -300,7 +300,7 @@ public class NotificationsController : ControllerBase
 
         var now = DateTime.UtcNow;
         var unread = await _db.Notifications
-            .Where(n => n.UserId == userId && n.ReadAt == null)
+            .Where(n => n.UserId == userId && n.Channel == "PUSH" && n.ReadAt == null)
             .ToListAsync();
 
         foreach (var n in unread)
@@ -389,6 +389,18 @@ public class NotificationsController : ControllerBase
             "BOOKING_EXPIRED" => (
                 "Hold expired",
                 "Your reservation hold window has expired."
+            ),
+            "SECURITY_PASSWORD_CHANGED" => (
+                "Password changed",
+                "Your SmartLocker account password was just changed. If this wasn't you, contact Hotline 1900 1234 immediately."
+            ),
+            "SECURITY_PASSWORD_RESET" => (
+                "Password reset completed",
+                "Your SmartLocker password was just reset via OTP verification."
+            ),
+            "SECURITY_PROFILE_UPDATED" => (
+                "Account profile updated",
+                "Your account name or phone number was recently updated."
             ),
             _ => (n.Title, n.Body)
         };

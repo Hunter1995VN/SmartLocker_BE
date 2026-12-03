@@ -20,17 +20,20 @@ public class UserProfileService : IUserProfileService
     private readonly IPasswordHasher _passwordHasher;
     private readonly IPricingService _pricingService;
     private readonly ILogger<UserProfileService> _logger;
+    private readonly IUserAlertService? _alertService;
 
     public UserProfileService(
         ISmartLockerDbContext context,
         IPasswordHasher passwordHasher,
         IPricingService pricingService,
-        ILogger<UserProfileService> logger)
+        ILogger<UserProfileService> logger,
+        IUserAlertService? alertService = null)
     {
         _context = context;
         _passwordHasher = passwordHasher;
         _pricingService = pricingService;
         _logger = logger;
+        _alertService = alertService;
     }
 
     /// <summary>
@@ -224,6 +227,8 @@ public class UserProfileService : IUserProfileService
         }
 
         // Cập nhật thông tin
+        var phoneChanged = !string.Equals(user.Phone, cleanPhone, StringComparison.Ordinal);
+        var nameChanged = !string.Equals(user.FullName, request.FullName.Trim(), StringComparison.Ordinal);
         user.FullName = request.FullName.Trim();
         user.Phone = cleanPhone;
         // Ảnh đại diện chỉ đổi khi client gửi giá trị; bỏ trống = giữ nguyên (không xóa ảnh đã tải lên).
@@ -240,6 +245,20 @@ public class UserProfileService : IUserProfileService
 
         await _context.SaveChangesAsync(ct);
         _logger.LogInformation("Người dùng {UserId} đã cập nhật thông tin cá nhân.", userId);
+
+        if ((phoneChanged || nameChanged) && _alertService != null)
+        {
+            await _alertService.NotifyUserAsync(
+                userId,
+                UserAlertCategory.Security,
+                "SECURITY_PROFILE_UPDATED",
+                "Thông tin tài khoản vừa được cập nhật",
+                "Họ tên hoặc số điện thoại trên tài khoản SmartLocker của bạn vừa được thay đổi.",
+                "Account profile updated",
+                "Your SmartLocker account name or phone number was recently updated.",
+                deepLink: "/profile",
+                ct: ct);
+        }
 
         return await GetProfileAsync(userId, ct);
     }
@@ -315,6 +334,20 @@ public class UserProfileService : IUserProfileService
 
         await _context.SaveChangesAsync(ct);
         _logger.LogInformation("Người dùng {UserId} đã đổi mật khẩu thành công.", userId);
+
+        if (_alertService != null)
+        {
+            await _alertService.NotifyUserAsync(
+                userId,
+                UserAlertCategory.Security,
+                "SECURITY_PASSWORD_CHANGED",
+                "Mật khẩu tài khoản vừa được thay đổi",
+                "Mật khẩu đăng nhập SmartLocker của bạn vừa được đổi thành công. Nếu không phải bạn thực hiện, hãy liên hệ Hotline 1900 1234 ngay.",
+                "Password changed",
+                "Your SmartLocker account password was just changed. If this wasn't you, contact Hotline 1900 1234 immediately.",
+                deepLink: "/profile",
+                ct: ct);
+        }
 
         return ApiResponse<bool>.SuccessResponse(true, "Đổi mật khẩu thành công. Vui lòng sử dụng mật khẩu mới cho các lần đăng nhập tiếp theo.");
     }
