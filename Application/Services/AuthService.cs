@@ -69,11 +69,23 @@ public class AuthService
         if (string.IsNullOrWhiteSpace(req.FullName) || req.FullName.Trim().Length < 2)
             return Result<OtpSentResponse>.Failure("INVALID_NAME", "Vui lòng nhập họ và tên hợp lệ");
 
-        if (string.IsNullOrWhiteSpace(req.Email) || !req.Email.Contains("@") || !req.Email.Contains("."))
+        var trimmedEmail = req.Email?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(trimmedEmail)
+            || !System.Text.RegularExpressions.Regex.IsMatch(trimmedEmail, @"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$"))
             return Result<OtpSentResponse>.Failure("INVALID_EMAIL", "Email không đúng định dạng");
 
-        if (string.IsNullOrWhiteSpace(req.Phone) || req.Phone.Trim().Length < 10 || req.Phone.Trim().Length > 11)
-            return Result<OtpSentResponse>.Failure("INVALID_PHONE", "Số điện thoại phải có 10-11 số");
+        var rawPhone = req.Phone?.Trim() ?? string.Empty;
+        if (rawPhone.StartsWith("+84"))
+            rawPhone = "0" + rawPhone[3..];
+
+        var isValidDomestic = System.Text.RegularExpressions.Regex.IsMatch(rawPhone, @"^0[35789]\d{8}$");
+        var isValidInternational = rawPhone.StartsWith('+')
+            && rawPhone.Length is >= 8 and <= 16
+            && rawPhone[1] is >= '1' and <= '9'
+            && rawPhone[1..].All(char.IsAsciiDigit);
+
+        if (!isValidDomestic && !isValidInternational)
+            return Result<OtpSentResponse>.Failure("INVALID_PHONE", "Số điện thoại không hợp lệ");
 
         if (string.IsNullOrWhiteSpace(req.Password) || req.Password.Length < 8)
             return Result<OtpSentResponse>.Failure("WEAK_PASSWORD", "Mật khẩu phải có ít nhất 8 ký tự");
@@ -84,8 +96,8 @@ public class AuthService
         if (!req.AgreeTerms)
             return Result<OtpSentResponse>.Failure("TERMS_NOT_AGREED", "Bạn cần đồng ý với điều khoản dịch vụ");
 
-        var email = req.Email.Trim().ToLowerInvariant();
-        var phone = req.Phone.Trim();
+        var email = trimmedEmail.ToLowerInvariant();
+        var phone = rawPhone;
 
         // 2. Dọn dẹp các bản ghi User cũ bị kẹt ở trạng thái PENDING_VERIFICATION (chưa xác thực OTP) nếu có
         await _users.RemoveUnverifiedByEmailOrPhoneAsync(email, phone, ct);
@@ -247,9 +259,11 @@ public class AuthService
         if (string.IsNullOrWhiteSpace(req.Email) || string.IsNullOrWhiteSpace(req.Password))
             return Result<AuthResponse>.Failure("INVALID_CREDENTIALS", "Email và mật khẩu là bắt buộc");
 
-        var identifier = req.Email.ToLowerInvariant().Trim();
+        var rawIdentifier = req.Email.Trim();
+        var identifier = rawIdentifier.ToLowerInvariant();
+        var phoneIdentifier = rawIdentifier.StartsWith("+84") ? "0" + rawIdentifier[3..] : rawIdentifier;
         var user = await _users.GetByEmailAsync(identifier, ct)
-                   ?? await _users.GetByPhoneAsync(req.Email.Trim(), ct);
+                   ?? await _users.GetByPhoneAsync(phoneIdentifier, ct);
 
         if (user == null || string.IsNullOrEmpty(user.PasswordHash) || !_hasher.Verify(req.Password, user.PasswordHash))
             return Result<AuthResponse>.Failure("INVALID_CREDENTIALS", "Email hoặc mật khẩu không chính xác");

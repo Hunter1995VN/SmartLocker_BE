@@ -206,9 +206,9 @@ public class UserProfileService : IUserProfileService
             cleanPhone = "0" + cleanPhone.Substring(3);
         }
 
-        if (!Regex.IsMatch(cleanPhone, @"^0\d{9,10}$"))
+        if (!Regex.IsMatch(cleanPhone, @"^0[35789]\d{8}$") && !Regex.IsMatch(cleanPhone, @"^\+[1-9]\d{6,14}$"))
         {
-            return ApiResponse<UserProfileDto>.ErrorResponse("Số điện thoại không hợp lệ. Vui lòng nhập số điện thoại Việt Nam 10-11 số bắt đầu bằng số 0.");
+            return ApiResponse<UserProfileDto>.ErrorResponse("Số điện thoại không hợp lệ. Vui lòng nhập số Việt Nam (10 số) hoặc số quốc tế kèm mã vùng (vd: +81..., +82...).");
         }
 
         // Kiểm tra trùng SĐT với tài khoản khác
