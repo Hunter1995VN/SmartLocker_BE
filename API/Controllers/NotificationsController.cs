@@ -173,7 +173,7 @@ public class NotificationsController : ControllerBase
 
         foreach (var b in recentBookings)
         {
-            var type = b.IsOverdue
+            var displayType = b.IsOverdue
                 ? "OVERDUE_ALERT"
                 : b.Status switch
                 {
@@ -185,11 +185,20 @@ public class NotificationsController : ControllerBase
                     _ => "BOOKING_UPDATE"
                 };
 
-            var key = $"{b.Id}|{type}";
+            var dbType = displayType switch
+            {
+                "BOOKING_CONFIRMED" => "BOOKING_CONFIRMED",
+                "CHECK_IN_STORED" => "STORED_CONFIRM",
+                "OVERDUE_ALERT" => "OVERDUE_START",
+                "BOOKING_COMPLETED" => "COMPLETED",
+                _ => "GENERIC"
+            };
+
+            var key = $"{b.Id}|{dbType}";
             if (keySet.Contains(key)) continue;
 
             var stationName = b.Station?.Name ?? "SmartLocker";
-            var (title, body, deepLink) = BuildBookingNotificationCopy(b, type, stationName);
+            var (title, body, deepLink) = BuildBookingNotificationCopy(b, displayType, stationName);
             _db.Notifications.Add(new Notification
             {
                 Id = Guid.NewGuid(),
@@ -197,7 +206,7 @@ public class NotificationsController : ControllerBase
                 BookingId = b.Id,
                 Channel = "PUSH",
                 Status = "SENT",
-                NotificationType = type,
+                NotificationType = dbType,
                 Title = title,
                 Body = body,
                 DeepLink = deepLink,
@@ -218,7 +227,7 @@ public class NotificationsController : ControllerBase
                 UserId = userId,
                 Channel = "PUSH",
                 Status = "SENT",
-                NotificationType = "WELCOME_SYSTEM",
+                NotificationType = "GENERIC",
                 Title = "Chào mừng đến với SmartLocker!",
                 Body = "Hệ thống thông báo đã sẵn sàng. Bạn sẽ nhận được cập nhật tức thì khi đặt tủ, gửi đồ, sắp hết giờ hoặc hoàn tiền.",
                 DeepLink = "/find-station",
@@ -241,12 +250,13 @@ public class NotificationsController : ControllerBase
 
         var items = rows.Select(n =>
         {
-            var (title, body) = isEn ? LocalizeNotificationToEnglish(n) : (n.Title, n.Body);
+            var displayType = ResolveDisplayNotificationType(n);
+            var (title, body) = isEn ? LocalizeNotificationToEnglish(n, displayType) : (n.Title, n.Body);
             return new NotificationItemDto
             {
                 Id = n.Id,
                 BookingId = n.BookingId,
-                NotificationType = n.NotificationType,
+                NotificationType = displayType,
                 Title = title,
                 Body = body,
                 DeepLink = n.DeepLink,
@@ -359,9 +369,36 @@ public class NotificationsController : ControllerBase
         };
     }
 
-    private static (string title, string body) LocalizeNotificationToEnglish(Notification n)
+    private static string ResolveDisplayNotificationType(Notification n)
     {
-        return n.NotificationType switch
+        if (string.Equals(n.DeepLink, "/profile", StringComparison.OrdinalIgnoreCase))
+        {
+            if (n.Title.Contains("đặt lại", StringComparison.OrdinalIgnoreCase))
+                return "SECURITY_PASSWORD_RESET";
+            if (n.Title.Contains("Mật khẩu", StringComparison.OrdinalIgnoreCase))
+                return "SECURITY_PASSWORD_CHANGED";
+            return "SECURITY_PROFILE_UPDATED";
+        }
+
+        if (n.NotificationType == "STORED_CONFIRM") return "CHECK_IN_STORED";
+        if (n.NotificationType == "OVERDUE_START") return "OVERDUE_ALERT";
+        if (n.NotificationType == "COMPLETED") return "BOOKING_COMPLETED";
+        if (n.NotificationType == "GENERIC")
+        {
+            if (string.Equals(n.DeepLink, "/find-station", StringComparison.OrdinalIgnoreCase))
+                return "WELCOME_SYSTEM";
+            if (n.Title.Contains("hủy", StringComparison.OrdinalIgnoreCase))
+                return "BOOKING_CANCELLED";
+            if (n.Title.Contains("hết hạn", StringComparison.OrdinalIgnoreCase))
+                return "BOOKING_EXPIRED";
+        }
+
+        return n.NotificationType;
+    }
+
+    private static (string title, string body) LocalizeNotificationToEnglish(Notification n, string displayType)
+    {
+        return displayType switch
         {
             "WELCOME_SYSTEM" => (
                 "Welcome to SmartLocker!",

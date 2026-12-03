@@ -43,60 +43,81 @@ public class UserAlertService : IUserAlertService
         string? deepLink = null,
         CancellationToken ct = default)
     {
-        var user = await _db.Users.AsNoTracking()
-            .FirstOrDefaultAsync(u => u.Id == userId && u.DeletedAt == null, ct);
-        if (user == null) return;
-
-        var prefs = await LoadPreferencesAsync(userId, ct);
-        if (!IsCategoryEnabled(prefs, category)) return;
-
-        var isEn = string.Equals(prefs.PreferredLanguage, "en", StringComparison.OrdinalIgnoreCase);
-        var localizedTitle = isEn ? titleEn : titleVi;
-        var localizedBody = isEn ? bodyEn : bodyVi;
-        var now = DateTime.UtcNow;
-
-        // 1. In-App Notification (luôn lưu cho Security/Overdue hoặc khi EnableWebPush = true)
-        if (category == UserAlertCategory.Security || category == UserAlertCategory.OverduePenalty || prefs.EnableWebPush)
+        try
         {
-            _db.Notifications.Add(new Notification
-            {
-                Id = Guid.NewGuid(),
-                UserId = userId,
-                BookingId = bookingId,
-                Channel = "PUSH",
-                Status = "SENT",
-                NotificationType = notificationType,
-                Title = titleVi,
-                Body = bodyVi,
-                DeepLink = deepLink,
-                SentAt = now,
-                CreatedAt = now
-            });
-        }
+            var user = await _db.Users.AsNoTracking()
+                .FirstOrDefaultAsync(u => u.Id == userId && u.DeletedAt == null, ct);
+            if (user == null) return;
 
-        // 2. Email Notification (khi EnableEmail = true)
-        if (prefs.EnableEmail && !string.IsNullOrWhiteSpace(user.Email))
+            var prefs = await LoadPreferencesAsync(userId, ct);
+            if (!IsCategoryEnabled(prefs, category)) return;
+
+            var isEn = string.Equals(prefs.PreferredLanguage, "en", StringComparison.OrdinalIgnoreCase);
+            var localizedTitle = isEn ? titleEn : titleVi;
+            var localizedBody = isEn ? bodyEn : bodyVi;
+            var dbType = ToDbNotificationType(notificationType);
+            var now = DateTime.UtcNow;
+
+            // 1. In-App Notification (luôn lưu cho Security/Overdue hoặc khi EnableWebPush = true)
+            if (category == UserAlertCategory.Security || category == UserAlertCategory.OverduePenalty || prefs.EnableWebPush)
+            {
+                _db.Notifications.Add(new Notification
+                {
+                    Id = Guid.NewGuid(),
+                    UserId = userId,
+                    BookingId = bookingId,
+                    Channel = "PUSH",
+                    Status = "SENT",
+                    NotificationType = dbType,
+                    Title = titleVi,
+                    Body = bodyVi,
+                    DeepLink = deepLink,
+                    SentAt = now,
+                    CreatedAt = now
+                });
+            }
+
+            // 2. Email Notification (khi EnableEmail = true)
+            if (prefs.EnableEmail && !string.IsNullOrWhiteSpace(user.Email))
+            {
+                var (emailSent, emailErr) = await TrySendEmailAsync(user.Email, user.FullName, localizedTitle, localizedBody, deepLink, category, isEn, ct);
+                _db.Notifications.Add(new Notification
+                {
+                    Id = Guid.NewGuid(),
+                    UserId = userId,
+                    BookingId = bookingId,
+                    Channel = "EMAIL",
+                    Status = emailSent ? "SENT" : "FAILED",
+                    NotificationType = dbType,
+                    Title = localizedTitle,
+                    Body = localizedBody,
+                    DeepLink = deepLink,
+                    SentAt = emailSent ? now : null,
+                    FailedReason = emailErr,
+                    CreatedAt = now
+                });
+            }
+
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (Exception ex)
         {
-            var (emailSent, emailErr) = await TrySendEmailAsync(user.Email, user.FullName, localizedTitle, localizedBody, deepLink, category, isEn, ct);
-            _db.Notifications.Add(new Notification
-            {
-                Id = Guid.NewGuid(),
-                UserId = userId,
-                BookingId = bookingId,
-                Channel = "EMAIL",
-                Status = emailSent ? "SENT" : "FAILED",
-                NotificationType = notificationType,
-                Title = localizedTitle,
-                Body = localizedBody,
-                DeepLink = deepLink,
-                SentAt = emailSent ? now : null,
-                FailedReason = emailErr,
-                CreatedAt = now
-            });
+            _logger.LogError(ex, "Lỗi gửi thông báo cho user {UserId} ({Type})", userId, notificationType);
         }
-
-        await _db.SaveChangesAsync(ct);
     }
+
+    private static string ToDbNotificationType(string notificationType) => notificationType switch
+    {
+        "BOOKING_CONFIRMED" or "CHECKIN_REMINDER" or "STORED_CONFIRM" or "EXPIRY_WARNING"
+            or "OVERDUE_START" or "OVERDUE_6H" or "OVERDUE_24H" or "OVERDUE_48H"
+            or "OVERDUE_72H_WARNING" or "ABANDON_NOTICE" or "COMPLETED"
+            or "INCIDENT_ALERT" or "GENERIC" => notificationType,
+        "CHECK_IN_STORED" => "STORED_CONFIRM",
+        "OVERDUE_ALERT" => "OVERDUE_START",
+        "BOOKING_COMPLETED" => "COMPLETED",
+        "SECURITY_PASSWORD_CHANGED" or "SECURITY_PASSWORD_RESET" => "INCIDENT_ALERT",
+        _ => "GENERIC"
+    };
 
     private async Task<NotificationPreferenceDto> LoadPreferencesAsync(Guid userId, CancellationToken ct)
     {
