@@ -4,6 +4,7 @@ using Application.DTOs.Auth;
 using Application.DTOs.Common;
 using Application.Interfaces;
 using Domain.Entities;
+using Domain.Enums;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -120,5 +121,276 @@ public class NotificationsController : ControllerBase
         return Ok(ApiResponse<NotificationPreferenceDto>.SuccessResponse(
             request,
             "Đã lưu tùy chọn kênh nhận thông báo (SMS, Email, WebPush) thành công"));
+    }
+
+    public class NotificationItemDto
+    {
+        public Guid Id { get; set; }
+        public Guid? BookingId { get; set; }
+        public string NotificationType { get; set; } = string.Empty;
+        public string Title { get; set; } = string.Empty;
+        public string Body { get; set; } = string.Empty;
+        public string? DeepLink { get; set; }
+        public bool IsRead { get; set; }
+        public DateTime? ReadAt { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    public class NotificationFeedResponse
+    {
+        public List<NotificationItemDto> Items { get; set; } = new();
+        public int UnreadCount { get; set; }
+    }
+
+    /// <summary>
+    /// GET /api/notifications — Lấy danh sách thông báo cho người dùng hiện tại, tự đồng bộ từ các đơn đặt tủ thực tế
+    /// </summary>
+    [HttpGet]
+    public async Task<IActionResult> GetNotifications([FromQuery] string? lang = "vi")
+    {
+        var userId = GetUserId();
+        if (userId == Guid.Empty)
+            return Unauthorized(ApiResponse<NotificationFeedResponse>.ErrorResponse("Vui lòng đăng nhập"));
+
+        var isEn = string.Equals(lang?.Trim(), "en", StringComparison.OrdinalIgnoreCase);
+
+        // Đồng bộ thông báo từ các đơn gần đây nếu chưa có bản ghi Notification tương ứng
+        var recentBookings = await _db.Bookings.AsNoTracking()
+            .Include(b => b.Station)
+            .Where(b => b.UserId == userId && b.Status != BookingStatus.PENDING_PAYMENT)
+            .OrderByDescending(b => b.UpdatedAt)
+            .Take(12)
+            .ToListAsync();
+
+        var existingKeys = await _db.Notifications.AsNoTracking()
+            .Where(n => n.UserId == userId && n.BookingId != null)
+            .Select(n => new { n.BookingId, n.NotificationType })
+            .ToListAsync();
+
+        var keySet = existingKeys.Select(x => $"{x.BookingId}|{x.NotificationType}").ToHashSet();
+        var newlyAdded = false;
+
+        foreach (var b in recentBookings)
+        {
+            var type = b.IsOverdue
+                ? "OVERDUE_ALERT"
+                : b.Status switch
+                {
+                    BookingStatus.CONFIRMED => "BOOKING_CONFIRMED",
+                    BookingStatus.STORED => "CHECK_IN_STORED",
+                    BookingStatus.COMPLETED or BookingStatus.COMPLETED_MANUAL => "BOOKING_COMPLETED",
+                    BookingStatus.CANCELLED => "BOOKING_CANCELLED",
+                    BookingStatus.NO_SHOW or BookingStatus.EXPIRED => "BOOKING_EXPIRED",
+                    _ => "BOOKING_UPDATE"
+                };
+
+            var key = $"{b.Id}|{type}";
+            if (keySet.Contains(key)) continue;
+
+            var stationName = b.Station?.Name ?? "SmartLocker";
+            var (title, body, deepLink) = BuildBookingNotificationCopy(b, type, stationName);
+            _db.Notifications.Add(new Notification
+            {
+                Id = Guid.NewGuid(),
+                UserId = userId,
+                BookingId = b.Id,
+                Channel = "PUSH",
+                Status = "SENT",
+                NotificationType = type,
+                Title = title,
+                Body = body,
+                DeepLink = deepLink,
+                SentAt = DateTime.UtcNow,
+                CreatedAt = b.UpdatedAt != default ? b.UpdatedAt : b.CreatedAt
+            });
+            keySet.Add(key);
+            newlyAdded = true;
+        }
+
+        // Nếu tài khoản chưa từng có thông báo nào, thêm thông báo chào mừng / kích hoạt kênh thông báo
+        var hasAnyNotification = newlyAdded || await _db.Notifications.AsNoTracking().AnyAsync(n => n.UserId == userId);
+        if (!hasAnyNotification)
+        {
+            _db.Notifications.Add(new Notification
+            {
+                Id = Guid.NewGuid(),
+                UserId = userId,
+                Channel = "PUSH",
+                Status = "SENT",
+                NotificationType = "WELCOME_SYSTEM",
+                Title = "Chào mừng đến với SmartLocker!",
+                Body = "Hệ thống thông báo đã sẵn sàng. Bạn sẽ nhận được cập nhật tức thì khi đặt tủ, gửi đồ, sắp hết giờ hoặc hoàn tiền.",
+                DeepLink = "/find-station",
+                SentAt = DateTime.UtcNow,
+                CreatedAt = DateTime.UtcNow
+            });
+            newlyAdded = true;
+        }
+
+        if (newlyAdded)
+        {
+            await _db.SaveChangesAsync();
+        }
+
+        var rows = await _db.Notifications.AsNoTracking()
+            .Where(n => n.UserId == userId)
+            .OrderByDescending(n => n.CreatedAt)
+            .Take(30)
+            .ToListAsync();
+
+        var items = rows.Select(n =>
+        {
+            var (title, body) = isEn ? LocalizeNotificationToEnglish(n) : (n.Title, n.Body);
+            return new NotificationItemDto
+            {
+                Id = n.Id,
+                BookingId = n.BookingId,
+                NotificationType = n.NotificationType,
+                Title = title,
+                Body = body,
+                DeepLink = n.DeepLink,
+                IsRead = n.ReadAt != null,
+                ReadAt = n.ReadAt,
+                CreatedAt = n.CreatedAt
+            };
+        }).ToList();
+
+        var feed = new NotificationFeedResponse
+        {
+            Items = items,
+            UnreadCount = items.Count(i => !i.IsRead)
+        };
+
+        return Ok(ApiResponse<NotificationFeedResponse>.SuccessResponse(feed));
+    }
+
+    /// <summary>
+    /// PATCH /api/notifications/{id}/read — Đánh dấu một thông báo đã đọc
+    /// </summary>
+    [HttpPatch("{id:guid}/read")]
+    public async Task<IActionResult> MarkAsRead(Guid id)
+    {
+        var userId = GetUserId();
+        if (userId == Guid.Empty)
+            return Unauthorized(ApiResponse<object>.ErrorResponse("Vui lòng đăng nhập"));
+
+        var notif = await _db.Notifications.FirstOrDefaultAsync(n => n.Id == id && n.UserId == userId);
+        if (notif == null)
+            return NotFound(ApiResponse<object>.ErrorResponse("Không tìm thấy thông báo"));
+
+        if (notif.ReadAt == null)
+        {
+            notif.ReadAt = DateTime.UtcNow;
+            notif.Status = "READ";
+            await _db.SaveChangesAsync();
+        }
+
+        return Ok(ApiResponse<object>.SuccessResponse(new { id = notif.Id, readAt = notif.ReadAt }));
+    }
+
+    /// <summary>
+    /// PATCH /api/notifications/read-all — Đánh dấu toàn bộ thông báo của người dùng đã đọc
+    /// </summary>
+    [HttpPatch("read-all")]
+    public async Task<IActionResult> MarkAllAsRead()
+    {
+        var userId = GetUserId();
+        if (userId == Guid.Empty)
+            return Unauthorized(ApiResponse<object>.ErrorResponse("Vui lòng đăng nhập"));
+
+        var now = DateTime.UtcNow;
+        var unread = await _db.Notifications
+            .Where(n => n.UserId == userId && n.ReadAt == null)
+            .ToListAsync();
+
+        foreach (var n in unread)
+        {
+            n.ReadAt = now;
+            n.Status = "READ";
+        }
+
+        if (unread.Count > 0)
+            await _db.SaveChangesAsync();
+
+        return Ok(ApiResponse<object>.SuccessResponse(new { markedCount = unread.Count }));
+    }
+
+    private static (string title, string body, string deepLink) BuildBookingNotificationCopy(Booking b, string type, string stationName)
+    {
+        var link = $"/booking-detail?bookingId={b.Id}";
+        return type switch
+        {
+            "OVERDUE_ALERT" => (
+                $"Đơn {b.BookingCode} đang quá hạn",
+                $"Tủ cỡ {b.Size} tại {stationName} đã quá giờ thuê. Vui lòng thanh toán phụ phí và đến nhận đồ sớm.",
+                "/overdue-debt"
+            ),
+            "BOOKING_CONFIRMED" => (
+                $"Đặt tủ {b.BookingCode} thành công",
+                $"Đã xác nhận tủ cỡ {b.Size} tại {stationName}. Vé QR & mã PIN đã sẵn sàng để mở tủ.",
+                link
+            ),
+            "CHECK_IN_STORED" => (
+                $"Đơn {b.BookingCode} đang gửi đồ",
+                $"Bạn đã gửi hành lý tại {stationName}. Hạn lấy đồ: {b.EndAt.ToLocalTime():HH:mm dd/MM}.",
+                link
+            ),
+            "BOOKING_COMPLETED" => (
+                $"Hoàn tất đơn {b.BookingCode}",
+                $"Bạn đã nhận lại hành lý thành công tại {stationName}. Cảm ơn bạn đã sử dụng SmartLocker!",
+                "/my-bookings"
+            ),
+            "BOOKING_CANCELLED" => (
+                $"Đã hủy đơn {b.BookingCode}",
+                $"Đơn tại {stationName} đã được hủy. Hệ thống đang đối soát hoàn tiền theo chính sách.",
+                "/my-bookings"
+            ),
+            "BOOKING_EXPIRED" => (
+                $"Đơn {b.BookingCode} đã hết hạn giữ chỗ",
+                $"Đơn đặt tủ tại {stationName} đã quá thời gian giữ chỗ.",
+                "/my-bookings"
+            ),
+            _ => (
+                $"Cập nhật đơn {b.BookingCode}",
+                $"Trạng thái đơn tại {stationName} đã được cập nhật.",
+                link
+            )
+        };
+    }
+
+    private static (string title, string body) LocalizeNotificationToEnglish(Notification n)
+    {
+        return n.NotificationType switch
+        {
+            "WELCOME_SYSTEM" => (
+                "Welcome to SmartLocker!",
+                "Notifications are active. You will receive instant updates for bookings, check-in, expiry alerts, and refunds."
+            ),
+            "OVERDUE_ALERT" => (
+                "Overdue locker alert",
+                "Your locker booking is overdue. Please settle any surcharge and retrieve your luggage soon."
+            ),
+            "BOOKING_CONFIRMED" => (
+                "Booking confirmed",
+                "Your locker reservation is confirmed. Your QR code & PIN are ready to unlock."
+            ),
+            "CHECK_IN_STORED" => (
+                "Luggage stored in locker",
+                "Your luggage is safely stored. You can pick it up early anytime before expiration."
+            ),
+            "BOOKING_COMPLETED" => (
+                "Booking completed",
+                "You have picked up your luggage. Thank you for using SmartLocker!"
+            ),
+            "BOOKING_CANCELLED" => (
+                "Booking cancelled",
+                "Your booking has been cancelled and is queued for refund reconciliation per policy."
+            ),
+            "BOOKING_EXPIRED" => (
+                "Hold expired",
+                "Your reservation hold window has expired."
+            ),
+            _ => (n.Title, n.Body)
+        };
     }
 }
