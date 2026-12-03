@@ -420,21 +420,23 @@ public class AdminStationLockerService : IAdminStationLockerService
         if (await _db.Bookings.AnyAsync(b => b.LockerId == lockerId &&
             (b.Status == BookingStatus.CONFIRMED || b.Status == BookingStatus.STORED || b.Status == BookingStatus.PENDING_PAYMENT)))
             return ApiResponse<bool>.ErrorResponse("Ô tủ đang có đơn hoạt động; xử lý qua luồng sự cố của đơn");
-        if (request.BusinessStatus == LockerBusinessStatus.AVAILABLE &&
-            (request.HealthStatus != LockerHealthStatus.HEALTHY || locker.DoorState != "CLOSED"))
-            return ApiResponse<bool>.ErrorResponse("Chỉ đưa tủ khỏe và đã đóng cửa về khả dụng");
+        if (request.BusinessStatus == LockerBusinessStatus.AVAILABLE)
+        {
+            if (request.HealthStatus != LockerHealthStatus.HEALTHY)
+                return ApiResponse<bool>.ErrorResponse("Chỉ đưa ngăn tủ có tình trạng sức khỏe tốt (HEALTHY) về khả dụng");
+            if (locker.DoorState == "OPEN")
+                return ApiResponse<bool>.ErrorResponse("Cảm biến báo cửa ngăn đang mở; hãy đóng cửa trước khi đưa về khả dụng");
+        }
+        var trimmedReason = request.Reason.Trim();
         var oldStatus = locker.BusinessStatus;
         locker.BusinessStatus = request.BusinessStatus;
         locker.HealthStatus = request.HealthStatus;
-        if (!string.IsNullOrWhiteSpace(request.Reason))
-        {
-            locker.Notes = request.Reason;
-        }
+        locker.Notes = trimmedReason;
         locker.UpdatedAt = DateTime.UtcNow;
 
         await _db.SaveChangesAsync();
 
-        await _auditLog.LogAsync(adminUserId, null, "ADMIN", "UPDATE_LOCKER_STATUS", "Locker", locker.Id.ToString(), $"Đổi trạng thái tủ {locker.LockerCode} từ {oldStatus} sang {request.BusinessStatus}. Lý do: {request.Reason}");
+        await _auditLog.LogAsync(adminUserId, null, "ADMIN", "UPDATE_LOCKER_STATUS", "Locker", locker.Id.ToString(), $"Đổi trạng thái tủ {locker.LockerCode} từ {oldStatus} sang {request.BusinessStatus}. Lý do: {trimmedReason}");
 
         return ApiResponse<bool>.SuccessResponse(true, "Cập nhật trạng thái tủ thành công");
     }
