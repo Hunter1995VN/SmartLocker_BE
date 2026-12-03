@@ -1,12 +1,10 @@
 using System.Net;
-using System.Net.Http.Json;
 using System.Text.Json;
 using Application.DTOs.Auth;
 using Application.Interfaces;
 using Domain.Entities;
 using MailKit.Net.Smtp;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MimeKit;
@@ -14,28 +12,22 @@ using MimeKit;
 namespace Infrastructure.Services;
 
 /// <summary>
-/// Dịch vụ gửi thông báo đa kênh (In-App WebPush, Email SMTP, SMS Webhook/Log)
+/// Dịch vụ gửi thông báo đa kênh (In-App WebPush, Email SMTP)
 /// dựa trên cấu hình kênh nhận thông báo (UC-T22) của từng người dùng.
 /// </summary>
 public class UserAlertService : IUserAlertService
 {
     private readonly ISmartLockerDbContext _db;
     private readonly SmtpSettings _smtp;
-    private readonly IConfiguration _config;
-    private readonly HttpClient _http;
     private readonly ILogger<UserAlertService> _logger;
 
     public UserAlertService(
         ISmartLockerDbContext db,
         IOptionsSnapshot<SmtpSettings> smtp,
-        IConfiguration config,
-        HttpClient http,
         ILogger<UserAlertService> logger)
     {
         _db = db;
         _smtp = smtp.Value;
-        _config = config;
-        _http = http;
         _logger = logger;
     }
 
@@ -99,27 +91,6 @@ public class UserAlertService : IUserAlertService
                 DeepLink = deepLink,
                 SentAt = emailSent ? now : null,
                 FailedReason = emailErr,
-                CreatedAt = now
-            });
-        }
-
-        // 3. SMS Notification (khi EnableSms = true và có SĐT)
-        if (prefs.EnableSms && !string.IsNullOrWhiteSpace(user.Phone))
-        {
-            var (smsSent, smsErr) = await TrySendSmsAsync(user.Phone, $"[SmartLocker] {localizedTitle}: {localizedBody}", ct);
-            _db.Notifications.Add(new Notification
-            {
-                Id = Guid.NewGuid(),
-                UserId = userId,
-                BookingId = bookingId,
-                Channel = "SMS",
-                Status = smsSent ? "SENT" : "FAILED",
-                NotificationType = notificationType,
-                Title = localizedTitle,
-                Body = localizedBody,
-                DeepLink = deepLink,
-                SentAt = smsSent ? now : null,
-                FailedReason = smsErr,
                 CreatedAt = now
             });
         }
@@ -256,34 +227,5 @@ public class UserAlertService : IUserAlertService
             _logger.LogWarning(ex, "⚠️ Không gửi được email thông báo tới {Email}", toEmail);
             return (false, ex.Message);
         }
-    }
-
-    private async Task<(bool ok, string? error)> TrySendSmsAsync(string phone, string message, CancellationToken ct)
-    {
-        var webhookUrl = _config["SmsSettings:WebhookUrl"] ?? Environment.GetEnvironmentVariable("SMS_WEBHOOK_URL");
-        if (!string.IsNullOrWhiteSpace(webhookUrl))
-        {
-            try
-            {
-                var res = await _http.PostAsJsonAsync(webhookUrl, new { to = phone, message }, ct);
-                if (res.IsSuccessStatusCode)
-                {
-                    _logger.LogInformation("✅ Đã gửi SMS tới {Phone}", phone);
-                    return (true, null);
-                }
-                var body = await res.Content.ReadAsStringAsync(ct);
-                _logger.LogWarning("⚠️ SMS webhook trả mã {Status}: {Body}", res.StatusCode, body);
-                return (false, $"SMS webhook HTTP {(int)res.StatusCode}");
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "⚠️ Lỗi gửi SMS tới {Phone}", phone);
-                return (false, ex.Message);
-            }
-        }
-
-        // Chưa cấu hình nhà cung cấp SMS thực tế: ghi nhận lịch sử gửi SMS ở mức log hệ thống
-        _logger.LogInformation("📱 [SMS Alert -> {Phone}] {Message}", phone, message);
-        return (true, null);
     }
 }
