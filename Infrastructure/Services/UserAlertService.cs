@@ -77,10 +77,10 @@ public class UserAlertService : IUserAlertService
                 });
             }
 
-            // 2. Email Notification (khi EnableEmail = true)
+            // 2. Email Notification (khi EnableEmail = true — luôn gửi bằng tiếng Anh chuyên nghiệp)
             if (prefs.EnableEmail && !string.IsNullOrWhiteSpace(user.Email))
             {
-                var (emailSent, emailErr) = await TrySendEmailAsync(user.Email, user.FullName, localizedTitle, localizedBody, deepLink, category, isEn, ct);
+                var (emailSent, emailErr) = await TrySendEmailAsync(user.Email, user.FullName, titleEn, bodyEn, deepLink, notificationType, category, ct);
                 _db.Notifications.Add(new Notification
                 {
                     Id = Guid.NewGuid(),
@@ -89,8 +89,8 @@ public class UserAlertService : IUserAlertService
                     Channel = "EMAIL",
                     Status = emailSent ? "SENT" : "FAILED",
                     NotificationType = dbType,
-                    Title = localizedTitle,
-                    Body = localizedBody,
+                    Title = titleEn,
+                    Body = bodyEn,
                     DeepLink = deepLink,
                     SentAt = emailSent ? now : null,
                     FailedReason = emailErr,
@@ -170,8 +170,8 @@ public class UserAlertService : IUserAlertService
         string title,
         string body,
         string? deepLink,
+        string notificationType,
         UserAlertCategory category,
-        bool isEn,
         CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(_smtp.Username) ||
@@ -199,37 +199,41 @@ public class UserAlertService : IUserAlertService
                 : "https://www.smartlocker.id.vn";
 
             var vnTime = DateTime.UtcNow.AddHours(7).ToString("HH:mm dd/MM/yyyy");
-            var safeName = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(fullName) ? (isEn ? "Customer" : "Quý khách") : fullName);
+            var safeName = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(fullName) ? "Customer" : fullName);
             var safeTitle = WebUtility.HtmlEncode(title);
             var safeBody = WebUtility.HtmlEncode(body);
-            var accent = category == UserAlertCategory.Security || category == UserAlertCategory.OverduePenalty ? "#dc2626" : "#2563eb";
-            var greeting = isEn ? $"Hello {safeName}," : $"Xin chào {safeName},";
-            var timeLabel = isEn ? $"Time: {vnTime} (GMT+7)" : $"Thời gian: {vnTime} (GMT+7)";
-            var btnText = isEn ? "Open SmartLocker" : "Mở SmartLocker";
-            var footerNote = category == UserAlertCategory.Security
-                ? (isEn
-                    ? "If you did not perform this action, please contact our 24/7 hotline 1900 1234 immediately."
-                    : "Nếu bạn không thực hiện thay đổi này, vui lòng liên hệ ngay Tổng đài hỗ trợ 24/7: 1900 1234.")
-                : (isEn
-                    ? "Automated notification from SmartLocker."
-                    : "Thông báo từ hệ thống SmartLocker.");
+            var isWelcome = string.Equals(notificationType, "WELCOME_SYSTEM", StringComparison.OrdinalIgnoreCase);
+            var badgeText = isWelcome
+                ? "Welcome to SmartLocker"
+                : category == UserAlertCategory.Security
+                    ? "Account Security Alert"
+                    : "SmartLocker Notification";
+            var greeting = $"Hello {safeName},";
+            var timeLabel = $"Timestamp: {vnTime} (GMT+7)";
+            var btnText = isWelcome ? "Explore SmartLocker Stations" : "Open SmartLocker";
+            var footerNote = !isWelcome && category == UserAlertCategory.Security
+                ? "If you did not authorize this change, please contact our 24/7 Support Hotline at 1900 1234 or support@smartlocker.vn immediately."
+                : "Need assistance? Contact our 24/7 Support Hotline at 1900 1234 or support@smartlocker.vn.";
 
             msg.Body = new BodyBuilder
             {
                 TextBody = $"{greeting}\n\n{title}\n{body}\n{timeLabel}\n{targetUrl}\n\n{footerNote}",
                 HtmlBody = $@"
-<div style=""font-family: 'Segoe UI', Arial, sans-serif; max-width: 560px; margin: 0 auto; background: #f8fafc; padding: 24px; border-radius: 16px;"">
-  <div style=""background: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 24px;"">
-    <div style=""display: inline-block; padding: 4px 10px; border-radius: 999px; background: {accent}15; color: {accent}; font-size: 12px; font-weight: 700; margin-bottom: 12px;"">
-      SmartLocker Notification
-    </div>
-    <h2 style=""margin: 0 0 12px; color: #0f172a; font-size: 20px;"">{safeTitle}</h2>
+<div style=""font-family: 'Segoe UI', Arial, sans-serif; max-width: 560px; margin: 0 auto; background: #f8f9ff; padding: 20px; border-radius: 16px;"">
+  <div style=""background: linear-gradient(135deg, #2563eb, #004ac6); padding: 28px 24px; text-align: center; border-radius: 16px 16px 0 0;"">
+    <div style=""display: inline-block; width: 44px; height: 44px; line-height: 44px; border-radius: 12px; background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.28); font-size: 22px; margin-bottom: 10px;"">&#128274;</div>
+    <h1 style=""color: #ffffff; margin: 0; font-size: 24px; letter-spacing: -0.3px;"">SmartLocker</h1>
+    <p style=""color: rgba(255,255,255,0.88); margin: 6px 0 0; font-size: 13px; font-weight: 600;"">{badgeText}</p>
+  </div>
+  <div style=""background: #ffffff; border: 1px solid #e2e8f0; border-top: none; border-radius: 0 0 16px 16px; padding: 26px 24px;"">
+    <h2 style=""margin: 0 0 12px; color: #0b1c30; font-size: 19px;"">{safeTitle}</h2>
     <p style=""margin: 0 0 12px; color: #334155; font-size: 14px; line-height: 1.6;"">{greeting}</p>
-    <p style=""margin: 0 0 16px; color: #1e293b; font-size: 14px; line-height: 1.6; background: #f1f5f9; padding: 14px; border-radius: 10px;"">{safeBody}</p>
-    <p style=""margin: 0 0 18px; color: #64748b; font-size: 12px;"">{timeLabel}</p>
-    <a href=""{targetUrl}"" style=""display: inline-block; background: #2563eb; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 10px 18px; border-radius: 10px;"">{btnText}</a>
-    <hr style=""border: none; border-top: 1px solid #e2e8f0; margin: 20px 0 12px;"" />
-    <p style=""margin: 0; color: #64748b; font-size: 12px; line-height: 1.5;"">{footerNote}</p>
+    <p style=""margin: 0 0 16px; color: #1e293b; font-size: 14px; line-height: 1.65; background: #f8f9ff; border-left: 3px solid #2563eb; padding: 14px; border-radius: 8px;"">{safeBody}</p>
+    <p style=""margin: 0 0 20px; color: #64748b; font-size: 12px;"">{timeLabel}</p>
+    <a href=""{targetUrl}"" style=""display: inline-block; background: #2563eb; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 13px; padding: 11px 20px; border-radius: 10px;"">{btnText}</a>
+    <hr style=""border: none; border-top: 1px solid #e2e8f0; margin: 22px 0 14px;"" />
+    <p style=""margin: 0 0 6px; color: #64748b; font-size: 12px; line-height: 1.5;"">{footerNote}</p>
+    <p style=""margin: 0; color: #94a3b8; font-size: 11px;"">&copy; 2026 SmartLocker. Smart Luggage Storage Network.</p>
   </div>
 </div>"
             }.ToMessageBody();
