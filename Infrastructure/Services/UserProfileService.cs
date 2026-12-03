@@ -1,3 +1,4 @@
+using Application.Common;
 using Application.DTOs.Common;
 using Application.DTOs.User;
 using Application.Interfaces;
@@ -183,14 +184,11 @@ public class UserProfileService : IUserProfileService
             return ApiResponse<UserProfileDto>.ErrorResponse("Không tìm thấy người dùng.");
         }
 
-        // Validate FullName
-        if (string.IsNullOrWhiteSpace(request.FullName) || request.FullName.Trim().Length < 2)
+        // Validate & normalize FullName
+        var (isValidName, normalizedName, nameError) = FullNameValidator.ValidateAndNormalize(request.FullName);
+        if (!isValidName)
         {
-            return ApiResponse<UserProfileDto>.ErrorResponse("Họ và tên không được để trống và phải có ít nhất 2 ký tự.");
-        }
-        if (request.FullName.Trim().Length > 100)
-        {
-            return ApiResponse<UserProfileDto>.ErrorResponse("Họ và tên không được vượt quá 100 ký tự.");
+            return ApiResponse<UserProfileDto>.ErrorResponse(nameError!);
         }
 
         // Validate & Clean Phone
@@ -228,8 +226,8 @@ public class UserProfileService : IUserProfileService
 
         // Cập nhật thông tin
         var phoneChanged = !string.Equals(user.Phone, cleanPhone, StringComparison.Ordinal);
-        var nameChanged = !string.Equals(user.FullName, request.FullName.Trim(), StringComparison.Ordinal);
-        user.FullName = request.FullName.Trim();
+        var nameChanged = !string.Equals(user.FullName, normalizedName, StringComparison.Ordinal);
+        user.FullName = normalizedName;
         user.Phone = cleanPhone;
         // Ảnh đại diện chỉ đổi khi client gửi giá trị; bỏ trống = giữ nguyên (không xóa ảnh đã tải lên).
         if (request.AvatarUrl != null)
