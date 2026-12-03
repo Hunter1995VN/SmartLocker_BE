@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using Application.Common;
 using Application.DTOs;
 using Application.DTOs.Auth;
 using Application.Interfaces;
@@ -70,8 +71,9 @@ public class AuthService
     public async Task<Result<OtpSentResponse>> RegisterInitiateAsync(RegisterRequest req, CancellationToken ct = default)
     {
         // 1. Validate cơ bản
-        if (string.IsNullOrWhiteSpace(req.FullName) || req.FullName.Trim().Length < 2)
-            return Result<OtpSentResponse>.Failure("INVALID_NAME", "Vui lòng nhập họ và tên hợp lệ");
+        var (isValidName, normalizedName, nameError) = FullNameValidator.ValidateAndNormalize(req.FullName);
+        if (!isValidName)
+            return Result<OtpSentResponse>.Failure("INVALID_NAME", nameError!);
 
         if (string.IsNullOrWhiteSpace(req.Email) || !req.Email.Contains("@") || !req.Email.Contains("."))
             return Result<OtpSentResponse>.Failure("INVALID_EMAIL", "Email không đúng định dạng");
@@ -111,7 +113,7 @@ public class AuthService
         // 5. Lưu tạm thông tin đăng ký vào bộ nhớ chờ xác thực OTP
         _pendingRegistrations[email] = new PendingRegistration
         {
-            FullName = req.FullName.Trim(),
+            FullName = normalizedName,
             Email = email,
             Phone = phone,
             PasswordHash = _hasher.Hash(req.Password),
