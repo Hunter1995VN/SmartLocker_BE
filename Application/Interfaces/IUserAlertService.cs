@@ -7,7 +7,8 @@ public enum UserAlertCategory
     CheckInReminder,
     ExpiryWarning,
     OverduePenalty,
-    RefundUpdate
+    RefundUpdate,
+    Promotional
 }
 
 public interface IUserAlertService

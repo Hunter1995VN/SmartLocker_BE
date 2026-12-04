@@ -2,10 +2,12 @@ namespace Infrastructure.Services;
 
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Application.DTOs.Auth;
 using Application.DTOs.Common;
 using Application.DTOs.Promotion;
 using Application.Interfaces;
 using Domain.Entities;
+using Domain.Enums;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -32,15 +34,18 @@ public class PromotionVoucherService : IPromotionVoucherService
     private readonly ISmartLockerDbContext _db;
     private readonly IAuditLogService _auditLog;
     private readonly ILogger<PromotionVoucherService> _logger;
+    private readonly IUserAlertService? _alertService;
 
     public PromotionVoucherService(
         ISmartLockerDbContext db,
         IAuditLogService auditLog,
-        ILogger<PromotionVoucherService> logger)
+        ILogger<PromotionVoucherService> logger,
+        IUserAlertService? alertService = null)
     {
         _db = db;
         _auditLog = auditLog;
         _logger = logger;
+        _alertService = alertService;
     }
 
     // ─── Internal Metadata Models ─────────────────────────────────────────────
@@ -1124,6 +1129,11 @@ public class PromotionVoucherService : IPromotionVoucherService
             voucher.Code,
             $"Phát hành mã Voucher {voucher.Code} ({voucher.Title}) thuộc chiến dịch {campaignId} — {voucher.DiscountType} {voucher.DiscountValue:N0}, Ngân sách mã: {budgetCap:N0}đ, Tối đa {voucher.UsageLimit} lượt.");
 
+        if (voucher.IsActive && _alertService != null)
+        {
+            await NotifySubscribersNewVoucherAsync(voucher);
+        }
+
         var refreshed = await LoadContextAsync(false);
         var created = refreshed.Vouchers.First(v => v.Id == voucher.Id);
         return ApiResponse<VoucherAdminDto>.SuccessResponse(
@@ -1547,6 +1557,79 @@ public class PromotionVoucherService : IPromotionVoucherService
         finally
         {
             _redeemSemaphore.Release();
+        }
+    }
+
+    private async Task NotifySubscribersNewVoucherAsync(Voucher voucher)
+    {
+        if (_alertService == null) return;
+        try
+        {
+            var prefLogs = await _db.AuditLogs.AsNoTracking()
+                .Where(a => a.Action == "USER_NOTIFICATION_PREFS" && a.UserId != null)
+                .OrderByDescending(a => a.CreatedAt)
+                .Select(a => new { UserId = a.UserId!.Value, a.Details })
+                .ToListAsync();
+
+            var subscribedIds = new List<Guid>();
+            var seenUsers = new HashSet<Guid>();
+            foreach (var log in prefLogs)
+            {
+                if (!seenUsers.Add(log.UserId) || string.IsNullOrWhiteSpace(log.Details))
+                    continue;
+                try
+                {
+                    var prefs = JsonSerializer.Deserialize<NotificationPreferenceDto>(log.Details, _jsonOpts);
+                    if (prefs?.PromotionalAlert == true)
+                        subscribedIds.Add(log.UserId);
+                }
+                catch
+                {
+                    // Ignore malformed preference JSON
+                }
+            }
+
+            if (subscribedIds.Count == 0) return;
+
+            var activeTravelers = await _db.Users.AsNoTracking()
+                .Where(u => subscribedIds.Contains(u.Id)
+                    && u.Role == UserRole.TRAVELER
+                    && u.Status == UserStatus.ACTIVE
+                    && u.DeletedAt == null)
+                .Select(u => u.Id)
+                .ToListAsync();
+
+            if (activeTravelers.Count == 0) return;
+
+            var isPercent = string.Equals(voucher.DiscountType, "PERCENT", StringComparison.OrdinalIgnoreCase);
+            var discountVi = isPercent
+                ? $"{voucher.DiscountValue:0.##}% (tối đa {voucher.MaxDiscountAmount:N0}đ)"
+                : $"{voucher.DiscountValue:N0}đ";
+            var discountEn = isPercent
+                ? $"{voucher.DiscountValue:0.##}% off (up to {voucher.MaxDiscountAmount:N0} VND)"
+                : $"{voucher.DiscountValue:N0} VND off";
+
+            var titleVi = $"Ưu đãi mới: Mã {voucher.Code}";
+            var bodyVi = $"{voucher.Title} — Giảm {discountVi}. Hạn dùng đến {voucher.EndDate.AddHours(7):dd/MM/yyyy}. Đặt tủ ngay để áp dụng mã!";
+            var titleEn = $"New Promo Code: {voucher.Code}";
+            var bodyEn = $"Use code {voucher.Code} ({voucher.Title}) for {discountEn}. Valid until {voucher.EndDate.AddHours(7):dd/MM/yyyy}.";
+
+            foreach (var userId in activeTravelers)
+            {
+                await _alertService.NotifyUserAsync(
+                    userId,
+                    UserAlertCategory.Promotional,
+                    "PROMO_VOUCHER_NEW",
+                    titleVi,
+                    bodyVi,
+                    titleEn,
+                    bodyEn,
+                    deepLink: "/find-station");
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Không thể gửi thông báo phát hành voucher {Code}", voucher.Code);
         }
     }
 }
