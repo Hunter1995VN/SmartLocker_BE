@@ -161,6 +161,7 @@ public class UserAlertService : IUserAlertService
         UserAlertCategory.CheckInReminder => prefs.CheckInReminderAlert,
         UserAlertCategory.ExpiryWarning => prefs.ExpiryWarningAlert,
         UserAlertCategory.RefundUpdate => prefs.BookingConfirmAlert,
+        UserAlertCategory.Promotional => prefs.PromotionalAlert,
         _ => true
     };
 
@@ -203,17 +204,26 @@ public class UserAlertService : IUserAlertService
             var safeTitle = WebUtility.HtmlEncode(title);
             var safeBody = WebUtility.HtmlEncode(body);
             var isWelcome = string.Equals(notificationType, "WELCOME_SYSTEM", StringComparison.OrdinalIgnoreCase);
+            var isPromo = string.Equals(notificationType, "PROMO_VOUCHER_NEW", StringComparison.OrdinalIgnoreCase);
             var badgeText = isWelcome
                 ? "Welcome to SmartLocker"
-                : category == UserAlertCategory.Security
-                    ? "Account Security Alert"
-                    : "SmartLocker Notification";
+                : isPromo
+                    ? "New Promo Voucher"
+                    : category == UserAlertCategory.Security
+                        ? "Account Security Alert"
+                        : "SmartLocker Notification";
             var greeting = $"Hello {safeName},";
             var timeLabel = $"Timestamp: {vnTime} (GMT+7)";
-            var btnText = isWelcome ? "Explore SmartLocker Stations" : "Open SmartLocker";
+            var btnText = isWelcome
+                ? "Explore SmartLocker Stations"
+                : isPromo
+                    ? "Book a Locker & Apply Code"
+                    : "Open SmartLocker";
             var footerNote = !isWelcome && category == UserAlertCategory.Security
                 ? "If you did not authorize this change, please contact our 24/7 Support Hotline at 1900 1234 or support@smartlocker.vn immediately."
-                : "Need assistance? Contact our 24/7 Support Hotline at 1900 1234 or support@smartlocker.vn.";
+                : isPromo
+                    ? "You received this offer because promotional alerts are enabled in your SmartLocker notification settings."
+                    : "Need assistance? Contact our 24/7 Support Hotline at 1900 1234 or support@smartlocker.vn.";
 
             msg.Body = new BodyBuilder
             {
