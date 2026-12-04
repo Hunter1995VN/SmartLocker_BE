@@ -395,6 +395,8 @@ public class NotificationsController : ControllerBase
             }
             if (n.Title.Contains("Gia hạn", StringComparison.OrdinalIgnoreCase))
                 return "BOOKING_EXTENDED";
+            if (n.Title.Contains("phụ phí quá hạn", StringComparison.OrdinalIgnoreCase))
+                return "OVERDUE_SETTLED";
             if (n.Title.Contains("hủy", StringComparison.OrdinalIgnoreCase))
                 return "BOOKING_CANCELLED";
             if (n.Title.Contains("hết hạn", StringComparison.OrdinalIgnoreCase))
@@ -415,6 +417,10 @@ public class NotificationsController : ControllerBase
             "OVERDUE_ALERT" => (
                 "Overdue locker alert",
                 "Your locker booking is overdue. Please settle any surcharge and retrieve your luggage soon."
+            ),
+            "OVERDUE_SETTLED" => (
+                "Overdue surcharge settled",
+                "Your overdue surcharge has been paid. Please retrieve your luggage within the 15-minute grace window."
             ),
             "BOOKING_CONFIRMED" => (
                 "Booking confirmed",
