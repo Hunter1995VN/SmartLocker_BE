@@ -385,5 +385,24 @@ public class PaymentService : IPaymentService
                 bookingId: payment.BookingId,
                 deepLink: $"/booking-detail?bookingId={payment.BookingId}");
         }
+        else if (payment.Kind == PaymentKind.OVERDUE && _alertService != null)
+        {
+            var stationName = await _context.Stations.AsNoTracking()
+                .Where(s => s.Id == payment.Booking.StationId)
+                .Select(s => s.Name)
+                .FirstOrDefaultAsync() ?? "SmartLocker";
+            var vnDeadline = payment.Booking.EndAt.AddHours(7).ToString("HH:mm dd/MM/yyyy");
+
+            await _alertService.NotifyUserAsync(
+                payment.Booking.UserId,
+                UserAlertCategory.OverduePenalty,
+                "OVERDUE_SETTLED",
+                $"Đã thanh toán phụ phí quá hạn đơn {payment.Booking.BookingCode}",
+                $"Phụ phí quá hạn tại {stationName} đã được thanh toán. Vui lòng đến nhận hành lý trước {vnDeadline}.",
+                $"Overdue Surcharge Settled: #{payment.Booking.BookingCode}",
+                $"Your overdue surcharge at {stationName} has been settled. Please pick up your luggage before {vnDeadline} (GMT+7).",
+                bookingId: payment.BookingId,
+                deepLink: $"/booking-detail?bookingId={payment.BookingId}");
+        }
     }
 }
