@@ -19,18 +19,22 @@ public class PaymentService : IPaymentService
     private readonly IOfflineTicketService _offlineTicketService;
     private readonly IAccessPinProtector _pinProtector;
     private readonly ILogger<PaymentService> _logger;
+    private readonly IUserAlertService? _alertService;
 
     public PaymentService(
         ISmartLockerDbContext context,
         IPaymentGatewayService paymentGateway,
         IOfflineTicketService offlineTicketService,
-        ILogger<PaymentService> logger, IAccessPinProtector pinProtector)
+        ILogger<PaymentService> logger,
+        IAccessPinProtector pinProtector,
+        IUserAlertService? alertService = null)
     {
         _context = context;
         _paymentGateway = paymentGateway;
         _offlineTicketService = offlineTicketService;
         _logger = logger;
         _pinProtector = pinProtector;
+        _alertService = alertService;
     }
 
     public async Task<ApiResponse<PaymentResultDto>> ProcessPayOSWebhookAsync(object webhookData)
@@ -234,11 +238,14 @@ public class PaymentService : IPaymentService
         payment.Gateway = "PAYOS";
         payment.WebhookReceivedAt = DateTime.UtcNow;
 
+        string? issuedPin = null;
+
         if (payment.Kind == PaymentKind.BASE)
         {
             payment.Booking.Status = BookingStatus.CONFIRMED;
 
             var randomCode = RandomNumberGenerator.GetInt32(0, 100000000).ToString("D8");
+            issuedPin = randomCode;
             var hashString = OnlineTicket.HashPin(randomCode);
 
             var offlineNonce = Guid.NewGuid().ToString("N");
@@ -337,5 +344,25 @@ public class PaymentService : IPaymentService
         }
 
         await _context.SaveChangesAsync();
+
+        if (payment.Kind == PaymentKind.BASE && _alertService != null)
+        {
+            var stationName = await _context.Stations.AsNoTracking()
+                .Where(s => s.Id == payment.Booking.StationId)
+                .Select(s => s.Name)
+                .FirstOrDefaultAsync() ?? "SmartLocker";
+
+            var pinDisplay = string.IsNullOrEmpty(issuedPin) ? "available in Booking Detail" : issuedPin;
+            await _alertService.NotifyUserAsync(
+                payment.Booking.UserId,
+                UserAlertCategory.BookingConfirm,
+                "BOOKING_CONFIRMED",
+                $"Đặt tủ {payment.Booking.BookingCode} thành công",
+                $"Đã xác nhận tủ cỡ {payment.Booking.Size} tại {stationName}. Mã PIN mở tủ: {pinDisplay}. Vui lòng check-in trong thời gian giữ chỗ.",
+                $"Booking Confirmed: #{payment.Booking.BookingCode}",
+                $"Your size {payment.Booking.Size} locker at {stationName} is confirmed. Access PIN: {pinDisplay}. Please check in within your 30-minute hold window.",
+                bookingId: payment.BookingId,
+                deepLink: $"/booking-detail?bookingId={payment.BookingId}");
+        }
     }
 }
