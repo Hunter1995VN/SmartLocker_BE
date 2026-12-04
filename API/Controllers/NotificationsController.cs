@@ -446,6 +446,14 @@ public class NotificationsController : ControllerBase
                 "Account profile updated",
                 "Your account name or phone number was recently updated."
             ),
+            "CHECKIN_REMINDER" => (
+                "Check-in reminder",
+                "Your 30-minute locker hold window is about to expire. Please check in at the kiosk soon."
+            ),
+            "EXPIRY_WARNING" => (
+                "Rental ending soon",
+                "Your locker rental period is ending soon. Extend your booking or pick up your luggage."
+            ),
             "PROMO_VOUCHER_NEW" => (
                 n.Title.Replace("Ưu đãi mới: Mã ", "New Promo Code: ", StringComparison.OrdinalIgnoreCase),
                 n.Body
