@@ -239,6 +239,7 @@ public class PaymentService : IPaymentService
         payment.WebhookReceivedAt = DateTime.UtcNow;
 
         string? issuedPin = null;
+        DateTime? extendedNewEndAt = null;
 
         if (payment.Kind == PaymentKind.BASE)
         {
@@ -281,6 +282,7 @@ public class PaymentService : IPaymentService
                     if (payload.TryGetProperty("NewEndAt", out var prop))
                     {
                         var newEndAt = prop.GetDateTime();
+                        extendedNewEndAt = newEndAt;
                         var oldEndAt = payment.Booking.EndAt;
                         payment.Booking.EndAt = newEndAt;
                         payment.Booking.IsOverdue = false;
@@ -361,6 +363,25 @@ public class PaymentService : IPaymentService
                 $"Đã xác nhận tủ cỡ {payment.Booking.Size} tại {stationName}. Mã PIN mở tủ: {pinDisplay}. Vui lòng check-in trong thời gian giữ chỗ.",
                 $"Booking Confirmed: #{payment.Booking.BookingCode}",
                 $"Your size {payment.Booking.Size} locker at {stationName} is confirmed. Access PIN: {pinDisplay}. Please check in within your 30-minute hold window.",
+                bookingId: payment.BookingId,
+                deepLink: $"/booking-detail?bookingId={payment.BookingId}");
+        }
+        else if (payment.Kind == PaymentKind.EXTENSION && extendedNewEndAt.HasValue && _alertService != null)
+        {
+            var stationName = await _context.Stations.AsNoTracking()
+                .Where(s => s.Id == payment.Booking.StationId)
+                .Select(s => s.Name)
+                .FirstOrDefaultAsync() ?? "SmartLocker";
+            var vnNewEnd = extendedNewEndAt.Value.AddHours(7).ToString("HH:mm dd/MM/yyyy");
+
+            await _alertService.NotifyUserAsync(
+                payment.Booking.UserId,
+                UserAlertCategory.BookingConfirm,
+                "BOOKING_EXTENDED",
+                $"Gia hạn đơn {payment.Booking.BookingCode} thành công",
+                $"Đơn tại {stationName} đã được gia hạn đến {vnNewEnd}. Mã QR & vé ngoại tuyến đã tự động cập nhật.",
+                $"Booking Extended: #{payment.Booking.BookingCode}",
+                $"Your booking at {stationName} has been extended until {vnNewEnd} (GMT+7). Your QR code and offline ticket have been updated automatically.",
                 bookingId: payment.BookingId,
                 deepLink: $"/booking-detail?bookingId={payment.BookingId}");
         }
