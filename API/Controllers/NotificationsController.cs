@@ -5,6 +5,7 @@ using Application.DTOs.Common;
 using Application.Interfaces;
 using Domain.Entities;
 using Domain.Enums;
+using Infrastructure.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -155,86 +156,104 @@ public class NotificationsController : ControllerBase
 
         var isEn = string.Equals(lang?.Trim(), "en", StringComparison.OrdinalIgnoreCase);
 
-        // Đồng bộ thông báo từ các đơn gần đây nếu chưa có bản ghi Notification tương ứng
-        var recentBookings = await _db.Bookings.AsNoTracking()
-            .Include(b => b.Station)
-            .Where(b => b.UserId == userId && b.Status != BookingStatus.PENDING_PAYMENT)
-            .OrderByDescending(b => b.UpdatedAt)
-            .Take(12)
-            .ToListAsync();
-
-        var existingKeys = await _db.Notifications.AsNoTracking()
-            .Where(n => n.UserId == userId && n.Channel == "PUSH" && n.BookingId != null)
-            .Select(n => new { n.BookingId, n.NotificationType })
-            .ToListAsync();
-
-        var keySet = existingKeys.Select(x => $"{x.BookingId}|{x.NotificationType}").ToHashSet();
-        var newlyAdded = false;
-
-        foreach (var b in recentBookings)
+        var roleName = GetUserRole();
+        if (string.IsNullOrWhiteSpace(roleName))
         {
-            var displayType = b.IsOverdue
-                ? "OVERDUE_ALERT"
-                : b.Status switch
+            roleName = await _db.Users.AsNoTracking()
+                .Where(u => u.Id == userId)
+                .Select(u => u.Role.ToString())
+                .FirstOrDefaultAsync();
+        }
+        var isAdmin = string.Equals(roleName, "ADMIN", StringComparison.OrdinalIgnoreCase) || User.IsInRole("ADMIN");
+        var isStaff = string.Equals(roleName, "STAFF", StringComparison.OrdinalIgnoreCase) || User.IsInRole("STAFF");
+
+        var newlyAdded = false;
+        if (isAdmin || isStaff)
+        {
+            newlyAdded = await AdminNotificationSyncService.SyncAsync(_db, userId, isAdmin);
+        }
+        else
+        {
+            // Đồng bộ thông báo từ các đơn gần đây nếu chưa có bản ghi Notification tương ứng (Traveler)
+            var recentBookings = await _db.Bookings.AsNoTracking()
+                .Include(b => b.Station)
+                .Where(b => b.UserId == userId && b.Status != BookingStatus.PENDING_PAYMENT)
+                .OrderByDescending(b => b.UpdatedAt)
+                .Take(12)
+                .ToListAsync();
+
+            var existingKeys = await _db.Notifications.AsNoTracking()
+                .Where(n => n.UserId == userId && n.Channel == "PUSH" && n.BookingId != null)
+                .Select(n => new { n.BookingId, n.NotificationType })
+                .ToListAsync();
+
+            var keySet = existingKeys.Select(x => $"{x.BookingId}|{x.NotificationType}").ToHashSet();
+
+            foreach (var b in recentBookings)
+            {
+                var displayType = b.IsOverdue
+                    ? "OVERDUE_ALERT"
+                    : b.Status switch
+                    {
+                        BookingStatus.CONFIRMED => "BOOKING_CONFIRMED",
+                        BookingStatus.STORED => "CHECK_IN_STORED",
+                        BookingStatus.COMPLETED or BookingStatus.COMPLETED_MANUAL => "BOOKING_COMPLETED",
+                        BookingStatus.CANCELLED => "BOOKING_CANCELLED",
+                        BookingStatus.NO_SHOW or BookingStatus.EXPIRED => "BOOKING_EXPIRED",
+                        _ => "BOOKING_UPDATE"
+                    };
+
+                var dbType = displayType switch
                 {
-                    BookingStatus.CONFIRMED => "BOOKING_CONFIRMED",
-                    BookingStatus.STORED => "CHECK_IN_STORED",
-                    BookingStatus.COMPLETED or BookingStatus.COMPLETED_MANUAL => "BOOKING_COMPLETED",
-                    BookingStatus.CANCELLED => "BOOKING_CANCELLED",
-                    BookingStatus.NO_SHOW or BookingStatus.EXPIRED => "BOOKING_EXPIRED",
-                    _ => "BOOKING_UPDATE"
+                    "BOOKING_CONFIRMED" => "BOOKING_CONFIRMED",
+                    "CHECK_IN_STORED" => "STORED_CONFIRM",
+                    "OVERDUE_ALERT" => "OVERDUE_START",
+                    "BOOKING_COMPLETED" => "COMPLETED",
+                    _ => "GENERIC"
                 };
 
-            var dbType = displayType switch
-            {
-                "BOOKING_CONFIRMED" => "BOOKING_CONFIRMED",
-                "CHECK_IN_STORED" => "STORED_CONFIRM",
-                "OVERDUE_ALERT" => "OVERDUE_START",
-                "BOOKING_COMPLETED" => "COMPLETED",
-                _ => "GENERIC"
-            };
+                var key = $"{b.Id}|{dbType}";
+                if (keySet.Contains(key)) continue;
 
-            var key = $"{b.Id}|{dbType}";
-            if (keySet.Contains(key)) continue;
+                var stationName = b.Station?.Name ?? "SmartLocker";
+                var (title, body, deepLink) = BuildBookingNotificationCopy(b, displayType, stationName);
+                _db.Notifications.Add(new Notification
+                {
+                    Id = Guid.NewGuid(),
+                    UserId = userId,
+                    BookingId = b.Id,
+                    Channel = "PUSH",
+                    Status = "SENT",
+                    NotificationType = dbType,
+                    Title = title,
+                    Body = body,
+                    DeepLink = deepLink,
+                    SentAt = DateTime.UtcNow,
+                    CreatedAt = b.UpdatedAt != default ? b.UpdatedAt : b.CreatedAt
+                });
+                keySet.Add(key);
+                newlyAdded = true;
+            }
 
-            var stationName = b.Station?.Name ?? "SmartLocker";
-            var (title, body, deepLink) = BuildBookingNotificationCopy(b, displayType, stationName);
-            _db.Notifications.Add(new Notification
+            // Nếu tài khoản chưa từng có thông báo nào, thêm thông báo chào mừng / kích hoạt kênh thông báo
+            var hasAnyNotification = newlyAdded || await _db.Notifications.AsNoTracking().AnyAsync(n => n.UserId == userId && n.Channel == "PUSH");
+            if (!hasAnyNotification)
             {
-                Id = Guid.NewGuid(),
-                UserId = userId,
-                BookingId = b.Id,
-                Channel = "PUSH",
-                Status = "SENT",
-                NotificationType = dbType,
-                Title = title,
-                Body = body,
-                DeepLink = deepLink,
-                SentAt = DateTime.UtcNow,
-                CreatedAt = b.UpdatedAt != default ? b.UpdatedAt : b.CreatedAt
-            });
-            keySet.Add(key);
-            newlyAdded = true;
-        }
-
-        // Nếu tài khoản chưa từng có thông báo nào, thêm thông báo chào mừng / kích hoạt kênh thông báo
-        var hasAnyNotification = newlyAdded || await _db.Notifications.AsNoTracking().AnyAsync(n => n.UserId == userId && n.Channel == "PUSH");
-        if (!hasAnyNotification)
-        {
-            _db.Notifications.Add(new Notification
-            {
-                Id = Guid.NewGuid(),
-                UserId = userId,
-                Channel = "PUSH",
-                Status = "SENT",
-                NotificationType = "GENERIC",
-                Title = "Chào mừng đến với SmartLocker!",
-                Body = "Hệ thống thông báo đã sẵn sàng. Bạn sẽ nhận được cập nhật tức thì khi đặt tủ, gửi đồ, sắp hết giờ hoặc hoàn tiền.",
-                DeepLink = "/find-station",
-                SentAt = DateTime.UtcNow,
-                CreatedAt = DateTime.UtcNow
-            });
-            newlyAdded = true;
+                _db.Notifications.Add(new Notification
+                {
+                    Id = Guid.NewGuid(),
+                    UserId = userId,
+                    Channel = "PUSH",
+                    Status = "SENT",
+                    NotificationType = "GENERIC",
+                    Title = "Chào mừng đến với SmartLocker!",
+                    Body = "Hệ thống thông báo đã sẵn sàng. Bạn sẽ nhận được cập nhật tức thì khi đặt tủ, gửi đồ, sắp hết giờ hoặc hoàn tiền.",
+                    DeepLink = "/find-station",
+                    SentAt = DateTime.UtcNow,
+                    CreatedAt = DateTime.UtcNow
+                });
+                newlyAdded = true;
+            }
         }
 
         if (newlyAdded)
@@ -371,6 +390,9 @@ public class NotificationsController : ControllerBase
 
     private static string ResolveDisplayNotificationType(Notification n)
     {
+        var adminType = AdminNotificationSyncService.ResolveDisplayType(n);
+        if (adminType != null) return adminType;
+
         if (string.Equals(n.DeepLink, "/profile", StringComparison.OrdinalIgnoreCase))
         {
             if (n.Title.Contains("đặt lại", StringComparison.OrdinalIgnoreCase))
@@ -408,6 +430,9 @@ public class NotificationsController : ControllerBase
 
     private static (string title, string body) LocalizeNotificationToEnglish(Notification n, string displayType)
     {
+        var adminLocalized = AdminNotificationSyncService.TryLocalizeToEnglish(n, displayType);
+        if (adminLocalized.HasValue) return adminLocalized.Value;
+
         return displayType switch
         {
             "WELCOME_SYSTEM" => (
