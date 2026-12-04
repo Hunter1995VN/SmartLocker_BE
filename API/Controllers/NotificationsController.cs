@@ -393,6 +393,8 @@ public class NotificationsController : ControllerBase
                     return "PROMO_VOUCHER_NEW";
                 return "WELCOME_SYSTEM";
             }
+            if (n.Title.Contains("Gia hạn", StringComparison.OrdinalIgnoreCase))
+                return "BOOKING_EXTENDED";
             if (n.Title.Contains("hủy", StringComparison.OrdinalIgnoreCase))
                 return "BOOKING_CANCELLED";
             if (n.Title.Contains("hết hạn", StringComparison.OrdinalIgnoreCase))
@@ -417,6 +419,10 @@ public class NotificationsController : ControllerBase
             "BOOKING_CONFIRMED" => (
                 "Booking confirmed",
                 "Your locker reservation is confirmed. Your QR code & PIN are ready to unlock."
+            ),
+            "BOOKING_EXTENDED" => (
+                "Booking extended",
+                "Your locker rental has been extended successfully. Your QR code and offline ticket are updated."
             ),
             "CHECK_IN_STORED" => (
                 "Luggage stored in locker",
