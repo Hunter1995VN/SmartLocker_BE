@@ -386,7 +386,13 @@ public class NotificationsController : ControllerBase
         if (n.NotificationType == "GENERIC")
         {
             if (string.Equals(n.DeepLink, "/find-station", StringComparison.OrdinalIgnoreCase))
+            {
+                if (n.Title.Contains("voucher", StringComparison.OrdinalIgnoreCase)
+                    || n.Title.Contains("Ưu đãi", StringComparison.OrdinalIgnoreCase)
+                    || n.Title.Contains("mã giảm", StringComparison.OrdinalIgnoreCase))
+                    return "PROMO_VOUCHER_NEW";
                 return "WELCOME_SYSTEM";
+            }
             if (n.Title.Contains("hủy", StringComparison.OrdinalIgnoreCase))
                 return "BOOKING_CANCELLED";
             if (n.Title.Contains("hết hạn", StringComparison.OrdinalIgnoreCase))
@@ -439,6 +445,10 @@ public class NotificationsController : ControllerBase
             "SECURITY_PROFILE_UPDATED" => (
                 "Account profile updated",
                 "Your account name or phone number was recently updated."
+            ),
+            "PROMO_VOUCHER_NEW" => (
+                n.Title.Replace("Ưu đãi mới: Mã ", "New Promo Code: ", StringComparison.OrdinalIgnoreCase),
+                n.Body
             ),
             _ => (n.Title, n.Body)
         };
