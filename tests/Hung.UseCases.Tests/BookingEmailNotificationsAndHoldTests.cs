@@ -423,5 +423,66 @@ public class BookingEmailNotificationsAndHoldTests : IDisposable
         Assert.Equal("BOOKING_HOLD_15M", notifs[0].NotificationType);
     }
 
+    [Fact]
+    public async Task ExtendBookingReturnsVietQrAndOrderCodeOnCreateAndReuse()
+    {
+        _gateway.Setup(x => x.CreatePaymentLinkAsync(It.IsAny<long>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
+            .ReturnsAsync(new PaymentLinkResult
+            {
+                CheckoutUrl = "https://payos.test/ext",
+                PaymentLinkId = "pl_ext",
+                QrCode = "00020101021238570010A000000727012700069704220113VQRQTEST",
+                AccountNumber = "0123456789",
+                AccountName = "SMARTLOCKER",
+                Bin = "970422"
+            });
+
+        Guid bookingId;
+        var baseEnd = DateTime.UtcNow.AddHours(2);
+        using (var scope = _services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+            var booking = new Booking
+            {
+                Id = Guid.NewGuid(),
+                BookingCode = "BK-EXT-QR-1",
+                UserId = _userA,
+                StationId = _stationId,
+                LockerId = _lockerId,
+                PricingPolicyId = _policyId,
+                Size = LockerSize.M,
+                Status = BookingStatus.STORED,
+                StartAt = DateTime.UtcNow.AddHours(-1),
+                EndAt = baseEnd,
+                BaseAmount = 40000
+            };
+            db.Bookings.Add(booking);
+            await db.SaveChangesAsync();
+            bookingId = booking.Id;
+        }
+
+        _pricing.Setup(p => p.CalculateExtensionPriceAsync(It.IsAny<Booking>(), It.IsAny<DateTime>())).ReturnsAsync(20000m);
+
+        using (var scope = _services.CreateScope())
+        {
+            var svc = scope.ServiceProvider.GetRequiredService<IBookingService>();
+            var first = await svc.ExtendBookingAsync(_userA, bookingId, new ExtendBookingRequest { NewEndAt = baseEnd.AddHours(1) });
+            Assert.True(first.Success);
+            Assert.NotNull(first.Data);
+            Assert.Equal("00020101021238570010A000000727012700069704220113VQRQTEST", first.Data!.QrCode);
+            Assert.Equal("0123456789", first.Data.AccountNumber);
+            Assert.Equal("SMARTLOCKER", first.Data.AccountName);
+            Assert.Equal("970422", first.Data.Bin);
+            Assert.True(first.Data.OrderCode > 0);
+
+            // Gọi lại lần 2 (idempotent reuse) vẫn phải giữ nguyên QR & OrderCode
+            var second = await svc.ExtendBookingAsync(_userA, bookingId, new ExtendBookingRequest { NewEndAt = baseEnd.AddHours(1) });
+            Assert.True(second.Success);
+            Assert.Equal(first.Data.QrCode, second.Data!.QrCode);
+            Assert.Equal(first.Data.OrderCode, second.Data.OrderCode);
+            Assert.Equal(first.Data.Bin, second.Data.Bin);
+        }
+    }
+
     public void Dispose() => _services.Dispose();
 }
