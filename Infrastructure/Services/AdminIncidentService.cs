@@ -76,6 +76,46 @@ public class AdminIncidentService : IAdminIncidentService
             })
             .ToListAsync();
 
+        // Backfill ảnh từ LostItemReports cho các phiếu LF-... cũ chưa có EvidenceImageUrl.
+        var lostBookingIds = incidents
+            .Where(i => string.IsNullOrEmpty(i.EvidenceImageUrl)
+                && i.IncidentCode.StartsWith("LF-", StringComparison.Ordinal)
+                && i.BookingId.HasValue)
+            .Select(i => i.BookingId!.Value)
+            .Distinct()
+            .ToList();
+
+        if (lostBookingIds.Count > 0)
+        {
+            var lostPhotos = await _db.LostItemReports.AsNoTracking()
+                .Where(r => lostBookingIds.Contains(r.BookingId) && !string.IsNullOrEmpty(r.Photo))
+                .OrderByDescending(r => r.CreatedAt)
+                .Select(r => new { r.Id, r.BookingId, r.Photo })
+                .ToListAsync();
+
+            if (lostPhotos.Count > 0)
+            {
+                var byIncidentCode = lostPhotos.ToDictionary(
+                    r => "LF-" + r.Id.ToString("N")[..20],
+                    r => r.Photo);
+                var byBooking = lostPhotos
+                    .GroupBy(r => r.BookingId)
+                    .ToDictionary(g => g.Key, g => g.First().Photo);
+
+                foreach (var dto in incidents)
+                {
+                    if (!string.IsNullOrEmpty(dto.EvidenceImageUrl)
+                        || !dto.IncidentCode.StartsWith("LF-", StringComparison.Ordinal))
+                        continue;
+
+                    if (byIncidentCode.TryGetValue(dto.IncidentCode, out var exactPhoto))
+                        dto.EvidenceImageUrl = exactPhoto;
+                    else if (dto.BookingId.HasValue && byBooking.TryGetValue(dto.BookingId.Value, out var fallbackPhoto))
+                        dto.EvidenceImageUrl = fallbackPhoto;
+                }
+            }
+        }
+
         return ApiResponse<List<IncidentDto>>.SuccessResponse(incidents);
     }
 

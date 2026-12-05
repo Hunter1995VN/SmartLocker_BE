@@ -14,8 +14,21 @@ public class TravelerSupportAdminController(ISmartLockerDbContext db) : Controll
 {
     [HttpGet("lost-items")]
     public async Task<IActionResult> LostItems() => Ok(await db.LostItemReports.OrderByDescending(x => x.CreatedAt).Take(100)
-        .Select(x => new { x.Id, x.BookingId, x.Booking.BookingCode, x.Booking.StationId, x.Booking.LockerId,
-            x.Description, x.Photo, x.Status, x.StaffResponse, x.CreatedAt }).ToListAsync());
+        .Select(x => new
+        {
+            x.Id,
+            x.BookingId,
+            x.Booking.BookingCode,
+            x.Booking.StationId,
+            stationName = x.Booking.Station != null ? x.Booking.Station.Name : null,
+            x.Booking.LockerId,
+            lockerCode = x.Booking.Locker != null ? x.Booking.Locker.LockerCode : null,
+            x.Description,
+            x.Photo,
+            x.Status,
+            x.StaffResponse,
+            x.CreatedAt
+        }).ToListAsync());
     public record ResolveRequest(string Status, string Response);
     [HttpPost("lost-items/{id:guid}")]
     public Task<IActionResult> Resolve(Guid id, ResolveRequest request) => db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>

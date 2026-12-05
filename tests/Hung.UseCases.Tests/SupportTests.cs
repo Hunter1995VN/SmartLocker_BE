@@ -222,5 +222,45 @@ public class SupportTests : IDisposable
     [Theory] [InlineData("+84+901234567")] [InlineData("0901-abc-4567")] [InlineData("1234567")] [InlineData("1234567890123456")] [InlineData("a@")]
     public void MalformedContactsAreRejected(string contact) => Assert.False(Infrastructure.Services.SupportInput.IsContact(contact));
 
+    [Fact]
+    public async Task LostReportPhoto_PropagatesToIncidentAndBackfillsLegacyIncidents()
+    {
+        var user = new User { Id = owner, FullName = "Traveler", Email = "t@sl.vn", Phone = "0901112233" };
+        var station = new Station { Id = booking.StationId, Name = "Trạm Trung Tâm", Address = "Đà Nẵng", ContactPhone = "0900000000" };
+        booking.Locker!.StationId = station.Id;
+        booking.Locker.LockerCode = "A01";
+        db.AddRange(user, station);
+        await db.SaveChangesAsync();
+
+        var jpegBytes = new byte[]
+        {
+            0xff, 0xd8,
+            0xff, 0xc0, 0x00, 0x08, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01,
+            0xff, 0xda, 0x00, 0x02,
+            0x00, 0x00, 0x00,
+            0xff, 0xd9
+        };
+        var photoDataUrl = "data:image/jpeg;base64," + Convert.ToBase64String(jpegBytes);
+
+        Assert.IsType<OkObjectResult>(await controller.ReportLost(booking.Id, new("Ví da màu đen", photoDataUrl)));
+        var incident = Assert.Single(db.SecurityIncidents);
+        Assert.Equal(photoDataUrl, incident.EvidenceImageUrl);
+
+        // Simulate a legacy LF-... incident created before EvidenceImageUrl propagation was added
+        incident.EvidenceImageUrl = null;
+        await db.SaveChangesAsync();
+
+        var incidentService = new Infrastructure.Services.AdminIncidentService(
+            db,
+            Mock.Of<IAuditLogService>(),
+            Mock.Of<IMqttPublishService>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<Infrastructure.Services.AdminIncidentService>.Instance);
+
+        var listRes = await incidentService.GetIncidentsAsync(null, null);
+        Assert.True(listRes.Success);
+        var dto = Assert.Single(listRes.Data!);
+        Assert.Equal(photoDataUrl, dto.EvidenceImageUrl);
+    }
+
     public void Dispose() => db.Dispose();
 }
