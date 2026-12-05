@@ -60,6 +60,9 @@ public class BookingService : IBookingService
         if (request.StartAt < DateTime.UtcNow.AddMinutes(-2))
             return ApiResponse<CreateBookingResponse>.ErrorResponse("Thời gian bắt đầu không được ở trong quá khứ. Vui lòng chọn lại giờ hiện tại hoặc trong tương lai.");
 
+        if (request.StartAt > DateTime.UtcNow.AddDays(30).AddMinutes(5))
+            return ApiResponse<CreateBookingResponse>.ErrorResponse("Chỉ hỗ trợ đặt trước tối đa 30 ngày kể từ hôm nay.");
+
         var durationHours = (request.EndAt - request.StartAt).TotalHours;
 
         // Check user eligibility (BR-P08: OverdueDebt > 0 → blocked)
@@ -78,6 +81,19 @@ public class BookingService : IBookingService
         var station = await _context.Stations.FirstOrDefaultAsync(s => s.Id == request.StationId);
         if (station == null || station.Status != StationStatus.ACTIVE)
             return ApiResponse<CreateBookingResponse>.ErrorResponse("Trạm không hoạt động.");
+
+        // Validate station operating hours (GMT+7)
+        var vnStartTime = TimeOnly.FromDateTime(DateTime.SpecifyKind(request.StartAt, DateTimeKind.Utc).AddHours(7));
+        var is24hStation = station.OpensAt == TimeOnly.MinValue && station.ClosesAt >= new TimeOnly(23, 59);
+        if (!is24hStation && station.OpensAt != station.ClosesAt)
+        {
+            var withinHours = station.OpensAt < station.ClosesAt
+                ? (vnStartTime >= station.OpensAt && vnStartTime <= station.ClosesAt)
+                : (vnStartTime >= station.OpensAt || vnStartTime <= station.ClosesAt);
+            if (!withinHours)
+                return ApiResponse<CreateBookingResponse>.ErrorResponse(
+                    $"Giờ đến ({vnStartTime:HH:mm}) nằm ngoài giờ hoạt động của trạm ({station.OpensAt:HH:mm} - {station.ClosesAt:HH:mm}).");
+        }
 
         // Get pricing policy
         var policy = await _pricingService.GetActivePolicyAsync(request.StationId, lockerSize);
