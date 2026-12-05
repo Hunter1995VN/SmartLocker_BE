@@ -650,6 +650,10 @@ public class BookingService : IBookingService
         if (_notifications != null)
         {
             try { await _notifications.NotifyUserNotificationsChangedAsync(userId); } catch { }
+            if (refundAmount > 0)
+            {
+                try { await _notifications.NotifyOpsNotificationsChangedAsync(); } catch { }
+            }
         }
 
         if (_promotionService != null && (wasPendingPayment || booking.CancelPolicyRate == 1.00m))

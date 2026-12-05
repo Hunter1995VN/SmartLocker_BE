@@ -233,6 +233,8 @@ public class UserAlertService : IUserAlertService
                 "EXPIRY_WARNING" => isEn ? "Rental Expiring Soon" : "Nhắc nhở sắp hết hạn thuê tủ",
                 "BOOKING_EXTENDED" => isEn ? "Rental Extended" : "Gia hạn thời gian thuê thành công",
                 "BOOKING_CONFIRMED" => isEn ? "Payment Confirmed" : "Thanh toán thành công",
+                "REFUND_APPROVED" => isEn ? "Refund Approved & Processed" : "Hoàn tiền đã được phê duyệt",
+                "REFUND_REJECTED" => isEn ? "Refund Request Update" : "Cập nhật yêu cầu hoàn tiền",
                 _ when isWelcome => isEn ? "Welcome to SmartLocker" : "Chào mừng đến với SmartLocker",
                 _ when isPromo => isEn ? "New Promo Voucher" : "Ưu đãi mới từ SmartLocker",
                 _ when category == UserAlertCategory.Security => isEn ? "Account Security Alert" : "Cảnh báo bảo mật tài khoản",
@@ -251,6 +253,7 @@ public class UserAlertService : IUserAlertService
                 "STORED_CONFIRM" or "CHECK_IN_STORED" => isEn ? "Track Booking & Extend" : "Theo dõi tủ & Gia hạn",
                 "COMPLETED" or "BOOKING_COMPLETED" => isEn ? "View Receipt & Rate Station" : "Xem chi tiết & Đánh giá trạm",
                 "BOOKING_CANCELLED" or "BOOKING_EXPIRED" => isEn ? "View My Bookings" : "Xem lịch sử đặt chỗ",
+                "REFUND_APPROVED" or "REFUND_REJECTED" => isEn ? "View Booking & Refund Details" : "Xem chi tiết đơn & hoàn tiền",
                 _ when isWelcome => isEn ? "Explore SmartLocker Stations" : "Khám phá trạm SmartLocker",
                 _ when isPromo => isEn ? "Book a Locker & Apply Code" : "Đặt tủ & Áp dụng mã",
                 _ => isEn ? "Open SmartLocker" : "Mở SmartLocker"
