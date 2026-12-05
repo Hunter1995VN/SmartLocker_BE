@@ -60,6 +60,11 @@ public class NoShowJob(IServiceScopeFactory scopeFactory, ILogger<NoShowJob> log
                 await context.SaveChangesAsync(cancellationToken);
                 if (transaction != null) await transaction.CommitAsync(cancellationToken);
                 logger.LogInformation("Marked booking {BookingId} as NO_SHOW", id);
+                var lockerNotifications = scope.ServiceProvider.GetService<ILockerNotificationService>();
+                if (lockerNotifications != null)
+                {
+                    try { await lockerNotifications.NotifyUserNotificationsChangedAsync(booking.UserId, cancellationToken); } catch { }
+                }
             });
         }
     }

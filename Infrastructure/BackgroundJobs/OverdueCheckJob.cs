@@ -15,6 +15,7 @@ public class OverdueCheckJob : BackgroundService
 {
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<OverdueCheckJob> _logger;
+    private readonly HashSet<Guid> _notifiedOfflineDevices = new();
 
     public OverdueCheckJob(IServiceScopeFactory scopeFactory, ILogger<OverdueCheckJob> logger)
     {
@@ -27,6 +28,7 @@ public class OverdueCheckJob : BackgroundService
         using var scope = _scopeFactory.CreateScope();
         var context = scope.ServiceProvider.GetRequiredService<ISmartLockerDbContext>();
         var alertService = scope.ServiceProvider.GetService<IUserAlertService>();
+        var lockerNotifications = scope.ServiceProvider.GetService<ILockerNotificationService>();
 
         var storedBookings = await context.Bookings
             .Include(b => b.PricingPolicy)
@@ -69,6 +71,30 @@ public class OverdueCheckJob : BackgroundService
                 {
                     await context.SaveChangesAsync(stoppingToken);
                     _logger.LogInformation($"Marked {newlyOverdue.Count} bookings as Overdue.");
+                    if (lockerNotifications != null)
+                    {
+                        try { await lockerNotifications.NotifyOpsNotificationsChangedAsync(stoppingToken); } catch { }
+                    }
+                }
+
+                // Phát hiện thiết bị IoT mới mất kết nối (> 2 phút không heartbeat) để đẩy thông báo real-time tới Admin/Staff
+                var heartbeatCutoff = now.AddMinutes(-2);
+                var offlineDeviceIds = await context.IoTDevices.AsNoTracking()
+                    .Where(d => d.ConnectivityStatus == "OFFLINE"
+                        || d.ConnectivityStatus == "DEGRADED"
+                        || d.LastSeenAt == null
+                        || d.LastSeenAt < heartbeatCutoff)
+                    .Select(d => d.Id)
+                    .ToListAsync(stoppingToken);
+
+                var offlineSet = offlineDeviceIds.ToHashSet();
+                var hasNewOffline = offlineDeviceIds.Any(id => !_notifiedOfflineDevices.Contains(id));
+                _notifiedOfflineDevices.IntersectWith(offlineSet);
+                foreach (var id in offlineDeviceIds) _notifiedOfflineDevices.Add(id);
+
+                if (hasNewOffline && lockerNotifications != null)
+                {
+                    try { await lockerNotifications.NotifyOpsNotificationsChangedAsync(stoppingToken); } catch { }
                 }
 
                 if (alertService != null)

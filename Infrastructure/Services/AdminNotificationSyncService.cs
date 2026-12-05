@@ -322,7 +322,14 @@ public static class AdminNotificationSyncService
     {
         var link = n.DeepLink;
         if (string.IsNullOrWhiteSpace(link) || !link.StartsWith("/admin", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.Equals(n.NotificationType, "INCIDENT_ALERT", StringComparison.OrdinalIgnoreCase)
+                && n.Title.Contains("Thiết bị IoT", StringComparison.OrdinalIgnoreCase))
+            {
+                return "ADMIN_DEVICE_OFFLINE";
+            }
             return null;
+        }
 
         if (link.Contains("ref=mt-", StringComparison.OrdinalIgnoreCase))
             return "ADMIN_MAINTENANCE";

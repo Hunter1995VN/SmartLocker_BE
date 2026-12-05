@@ -79,4 +79,20 @@ public class LockerNotificationService : ILockerNotificationService
             receivedAt = DateTimeOffset.UtcNow.ToString("O")
         });
     }
+
+    public Task NotifyUserNotificationsChangedAsync(Guid userId, CancellationToken ct = default)
+    {
+        if (userId == Guid.Empty) return Task.CompletedTask;
+        return _hubContext.Clients.Group($"user_{userId:N}").SendAsync("NotificationsUpdated", new
+        {
+            userId,
+            occurredAt = DateTimeOffset.UtcNow.ToString("O")
+        }, ct);
+    }
+
+    public Task NotifyOpsNotificationsChangedAsync(CancellationToken ct = default) =>
+        _hubContext.Clients.Group("ops_notifications").SendAsync("OpsNotificationsUpdated", new
+        {
+            occurredAt = DateTimeOffset.UtcNow.ToString("O")
+        }, ct);
 }

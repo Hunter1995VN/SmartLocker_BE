@@ -400,7 +400,8 @@ public class AdminStationLockerService : IAdminStationLockerService
             {
                 // Delivery cannot roll back the committed operation; polling recovers a dropped event.
                 try { var stationId = await _db.Lockers.Where(l => l.Id == lockerId).Select(l => l.StationId).SingleAsync();
-                    await _notifications.NotifyLockerStatusChangedAsync(stationId, lockerId); } catch { }
+                    await _notifications.NotifyLockerStatusChangedAsync(stationId, lockerId);
+                    await _notifications.NotifyOpsNotificationsChangedAsync(); } catch { }
             }
             return result;
         });

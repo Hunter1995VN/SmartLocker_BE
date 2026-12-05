@@ -2,12 +2,17 @@ using System.Security.Claims;
 using System.Text.Json;
 using API.Controllers;
 using Application.DTOs.Common;
+using Application.Interfaces;
 using Domain.Entities;
 using Domain.Enums;
 using Infrastructure.Data;
+using Infrastructure.Services;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Moq;
 using Xunit;
 
 namespace Hung.UseCases.Tests;
@@ -19,7 +24,7 @@ public class AdminNotificationsTests : IDisposable
 
     public void Dispose() => db.Dispose();
 
-    private NotificationsController ControllerFor(User user)
+    private NotificationsController ControllerFor(User user, ILockerNotificationService? notifications = null)
     {
         var claims = new[]
         {
@@ -27,7 +32,7 @@ public class AdminNotificationsTests : IDisposable
             new Claim(ClaimTypes.Email, user.Email),
             new Claim(ClaimTypes.Role, user.Role.ToString()),
         };
-        return new NotificationsController(db)
+        return new NotificationsController(db, notifications)
         {
             ControllerContext = new()
             {
@@ -271,5 +276,52 @@ public class AdminNotificationsTests : IDisposable
         Assert.Contains("được giao", maintenanceItems[0].Title);
 
         Assert.Contains(feed.Items, i => i.NotificationType == "ADMIN_OVERDUE_DEBT" && i.Title.Contains("Traveler One"));
+    }
+
+    [Fact]
+    public async Task MarkReadAndUserAlert_PushRealtimeSignalRNotifications()
+    {
+        var (_, staff, traveler) = SeedOperationalEvents();
+        var mockNotif = new Mock<ILockerNotificationService>();
+        var ctrl = ControllerFor(staff, mockNotif.Object);
+
+        var feed = FeedOf(await ctrl.GetNotifications());
+        Assert.True(feed.UnreadCount > 1);
+
+        Assert.IsType<OkObjectResult>(await ctrl.MarkAsRead(feed.Items[0].Id));
+        mockNotif.Verify(n => n.NotifyUserNotificationsChangedAsync(staff.Id, It.IsAny<CancellationToken>()), Times.Once);
+
+        Assert.IsType<OkObjectResult>(await ctrl.MarkAllAsRead());
+        mockNotif.Verify(n => n.NotifyUserNotificationsChangedAsync(staff.Id, It.IsAny<CancellationToken>()), Times.Exactly(2));
+
+        var afterAll = FeedOf(await ctrl.GetNotifications());
+        Assert.Equal(0, afterAll.UnreadCount);
+
+        var smtpMock = new Mock<IOptionsSnapshot<SmtpSettings>>();
+        smtpMock.Setup(s => s.Value).Returns(new SmtpSettings());
+        var alertSvc = new UserAlertService(db, smtpMock.Object, NullLogger<UserAlertService>.Instance, mockNotif.Object);
+        await alertSvc.NotifyUserAsync(
+            traveler.Id,
+            UserAlertCategory.BookingConfirm,
+            "BOOKING_CONFIRMED",
+            "Đặt tủ thành công",
+            "Vé QR sẵn sàng",
+            "Booking confirmed",
+            "QR ready");
+
+        mockNotif.Verify(n => n.NotifyUserNotificationsChangedAsync(traveler.Id, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public void LegacyIoTIncidentNotificationWithoutAdminDeepLink_ResolvesAsDeviceOffline()
+    {
+        var n = new Notification
+        {
+            Id = Guid.NewGuid(),
+            NotificationType = "INCIDENT_ALERT",
+            Title = "Thiết bị IoT SIM-MQTT-001 mất kết nối",
+            DeepLink = null
+        };
+        Assert.Equal("ADMIN_DEVICE_OFFLINE", AdminNotificationSyncService.ResolveDisplayType(n));
     }
 }

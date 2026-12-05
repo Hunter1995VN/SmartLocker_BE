@@ -16,4 +16,14 @@ public interface ILockerNotificationService
     /// UC-S07: Broadcast kết quả chẩn đoán tự động Self-Test phần cứng về trạm.
     /// </summary>
     Task NotifySelfTestResultAsync(Guid stationId, string deviceCode, object result);
+
+    /// <summary>
+    /// Đẩy sự kiện cập nhật danh sách thông báo theo thời gian thực tới người dùng cụ thể.
+    /// </summary>
+    Task NotifyUserNotificationsChangedAsync(Guid userId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Đẩy sự kiện cập nhật thông báo vận hành theo thời gian thực tới Admin và Staff.
+    /// </summary>
+    Task NotifyOpsNotificationsChangedAsync(CancellationToken ct = default);
 }

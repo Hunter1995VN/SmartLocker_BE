@@ -14,12 +14,14 @@ public class AdminAbandonedPropertyService : IAdminAbandonedPropertyService
     private readonly ISmartLockerDbContext _db;
     private readonly IAuditLogService _auditLog;
     private readonly ILogger<AdminAbandonedPropertyService> _logger;
+    private readonly ILockerNotificationService? _notifications;
 
-    public AdminAbandonedPropertyService(ISmartLockerDbContext db, IAuditLogService auditLog, ILogger<AdminAbandonedPropertyService> logger)
+    public AdminAbandonedPropertyService(ISmartLockerDbContext db, IAuditLogService auditLog, ILogger<AdminAbandonedPropertyService> logger, ILockerNotificationService? notifications = null)
     {
         _db = db;
         _auditLog = auditLog;
         _logger = logger;
+        _notifications = notifications;
     }
 
     public async Task<ApiResponse<List<AbandonedPropertyRecordDto>>> GetAbandonedPropertiesAsync(string? status)
@@ -175,6 +177,10 @@ public class AdminAbandonedPropertyService : IAdminAbandonedPropertyService
 
         _db.AbandonedPropertyRecords.Add(record);
         await _db.SaveChangesAsync();
+        if (_notifications != null)
+        {
+            try { await _notifications.NotifyOpsNotificationsChangedAsync(); } catch { }
+        }
 
         _logger.LogInformation("📦 [ABANDONED PROPERTY] Staff {StaffName} lập biên bản 72h {RecordCode} cho tủ {LockerCode} tại trạm {StationName}",
             staff?.FullName, record.RecordCode, locker.LockerCode, station.Name);
