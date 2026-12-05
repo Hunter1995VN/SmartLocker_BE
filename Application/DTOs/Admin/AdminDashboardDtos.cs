@@ -12,6 +12,7 @@ public class AdminDashboardStatsDto
     public int MaintenanceLockers { get; set; }
     public double OverallOccupancyRate { get; set; }
     public int TotalActiveBookings { get; set; }
+    public int TotalIoTDevices { get; set; }
     public int OfflineIoTDevices { get; set; }
     public int OpenSecurityIncidents { get; set; }
     public int PendingAbandonedProperties { get; set; }
