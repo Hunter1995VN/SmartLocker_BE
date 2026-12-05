@@ -22,21 +22,19 @@ public class OverdueCheckJob : BackgroundService
         _logger = logger;
     }
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    public async Task RunOnceAsync(CancellationToken stoppingToken = default)
     {
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            try
-            {
-                using var scope = _scopeFactory.CreateScope();
-                var context = scope.ServiceProvider.GetRequiredService<ISmartLockerDbContext>();
-                var alertService = scope.ServiceProvider.GetService<IUserAlertService>();
+        using var scope = _scopeFactory.CreateScope();
+        var context = scope.ServiceProvider.GetRequiredService<ISmartLockerDbContext>();
+        var alertService = scope.ServiceProvider.GetService<IUserAlertService>();
 
-                var storedBookings = await context.Bookings
-                    .Include(b => b.PricingPolicy)
-                    .Include(b => b.Station)
-                    .Where(b => b.Status == BookingStatus.STORED && b.IsOverdue == false)
-                    .ToListAsync(stoppingToken);
+        var storedBookings = await context.Bookings
+            .Include(b => b.PricingPolicy)
+            .Include(b => b.Station)
+            .Include(b => b.Locker)
+            .Include(b => b.Extensions)
+            .Where(b => b.Status == BookingStatus.STORED && b.IsOverdue == false)
+            .ToListAsync(stoppingToken);
 
                 var now = DateTime.UtcNow;
                 var newlyOverdue = new List<Domain.Entities.Booking>();
@@ -96,27 +94,36 @@ public class OverdueCheckJob : BackgroundService
                             ct: stoppingToken);
                     }
 
-                    // 2. Rental ending soon (within 15 minutes before EndAt)
+                    // 2. Rental ending soon (15p - 10p before EndAt; re-alerts after each extension)
                     foreach (var b in storedBookings.Where(x => !x.IsOverdue))
                     {
                         var remaining = b.EndAt - now;
                         if (remaining <= TimeSpan.Zero || remaining > TimeSpan.FromMinutes(15))
                             continue;
 
+                        var lastCycleStart = b.Extensions
+                            .OrderByDescending(e => e.ExtendedAt)
+                            .Select(e => (DateTime?)e.ExtendedAt)
+                            .FirstOrDefault() ?? b.CheckedInAt ?? b.CreatedAt;
+
                         var sent = await context.Notifications.AsNoTracking()
-                            .AnyAsync(n => n.BookingId == b.Id && n.NotificationType == "EXPIRY_WARNING", stoppingToken);
+                            .AnyAsync(n => n.BookingId == b.Id
+                                && n.NotificationType == "EXPIRY_WARNING"
+                                && n.CreatedAt >= lastCycleStart, stoppingToken);
                         if (sent) continue;
 
                         var minsLeft = Math.Max(1, (int)Math.Ceiling(remaining.TotalMinutes));
                         var stationName = b.Station?.Name ?? "SmartLocker";
+                        var lockerLabel = b.Locker != null ? $"Ô tủ {b.Locker.LockerCode}" : $"Tủ cỡ {b.Size}";
+                        var endVn = DateTime.SpecifyKind(b.EndAt, DateTimeKind.Utc).AddHours(7).ToString("HH:mm dd/MM/yyyy");
                         await alertService.NotifyUserAsync(
                             b.UserId,
                             UserAlertCategory.ExpiryWarning,
                             "EXPIRY_WARNING",
-                            $"Đơn {b.BookingCode} sắp hết giờ thuê",
-                            $"Còn khoảng {minsLeft} phút nữa là hết giờ thuê tủ tại {stationName}. Bạn có thể gia hạn thêm hoặc đến nhận đồ.",
-                            $"Rental Ending Soon: #{b.BookingCode}",
-                            $"About {minsLeft} minute(s) remaining on your locker rental at {stationName}. Extend your booking or pick up your luggage soon.",
+                            $"Sắp hết hạn thuê {lockerLabel} (còn ~{minsLeft} phút) – Đơn {b.BookingCode}",
+                            $"{lockerLabel} tại {stationName} (Đơn {b.BookingCode}) sẽ hết thời gian thuê sau khoảng {minsLeft} phút (lúc {endVn} GMT+7). Vui lòng đến trả tủ đúng thời gian quy định để tránh phụ phí quá hạn, hoặc bấm gia hạn thêm nếu bạn vẫn có nhu cầu gửi đồ.",
+                            $"Rental Ending Soon ({minsLeft}m left) – #{b.BookingCode}",
+                            $"Your locker ({lockerLabel} at {stationName}) will expire in about {minsLeft} minute(s) at {endVn} (GMT+7). Please return the locker on time to avoid overdue fees, or extend your rental now.",
                             bookingId: b.Id,
                             deepLink: $"/booking-detail?bookingId={b.Id}",
                             ct: stoppingToken);
@@ -163,6 +170,19 @@ public class OverdueCheckJob : BackgroundService
                             ct: stoppingToken);
                     }
                 }
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                await RunOnceAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
             }
             catch (Exception ex)
             {

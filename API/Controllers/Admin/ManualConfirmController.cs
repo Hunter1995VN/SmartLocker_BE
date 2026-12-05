@@ -12,7 +12,10 @@ namespace API.Controllers.Admin;
 [Route("api/admin/manual-confirm")]
 [Authorize(Roles = "ADMIN,STAFF")]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
-public class ManualConfirmController(ISmartLockerDbContext db, ILockerNotificationService? notifications = null) : ControllerBase
+public class ManualConfirmController(
+    ISmartLockerDbContext db,
+    ILockerNotificationService? notifications = null,
+    IUserAlertService? userAlertService = null) : ControllerBase
 {
     [HttpGet]
     public async Task<IActionResult> List() => Ok(await db.Bookings
@@ -41,10 +44,37 @@ public class ManualConfirmController(ISmartLockerDbContext db, ILockerNotificati
             ? await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
         var result = await ApproveCore(id, request);
         if (result is OkObjectResult && transaction != null) await transaction.CommitAsync();
-        if (result is OkObjectResult && notifications != null)
+        if (result is OkObjectResult)
         {
-            var booking = await db.Bookings.Where(b => b.Id == id).Select(b => new { b.StationId, b.LockerId }).SingleAsync();
-            try { await notifications.NotifyLockerStatusChangedAsync(booking.StationId, booking.LockerId!.Value); } catch { /* Polling recovers delivery failure after commit. */ }
+            var bookingInfo = await db.Bookings
+                .AsNoTracking()
+                .Include(b => b.Station)
+                .Include(b => b.Locker)
+                .FirstOrDefaultAsync(b => b.Id == id);
+
+            if (bookingInfo != null && notifications != null && bookingInfo.LockerId.HasValue)
+            {
+                try { await notifications.NotifyLockerStatusChangedAsync(bookingInfo.StationId, bookingInfo.LockerId.Value); } catch { /* Polling recovers delivery failure after commit. */ }
+            }
+
+            if (bookingInfo != null && userAlertService != null)
+            {
+                var stationName = bookingInfo.Station?.Name ?? "SmartLocker";
+                var lockerCode = bookingInfo.Locker?.LockerCode ?? $"Cỡ {bookingInfo.Size}";
+                var checkOutVn = DateTime.SpecifyKind(bookingInfo.CheckedOutAt ?? DateTime.UtcNow, DateTimeKind.Utc)
+                    .AddHours(7).ToString("HH:mm:ss dd/MM/yyyy");
+
+                await userAlertService.NotifyUserAsync(
+                    bookingInfo.UserId,
+                    UserAlertCategory.BookingConfirm,
+                    "COMPLETED",
+                    $"Trả tủ thành công – Ô tủ {lockerCode} ({bookingInfo.BookingCode})",
+                    $"Đơn {bookingInfo.BookingCode} tại {stationName} (Ô tủ {lockerCode}) đã được nhân viên xác nhận hoàn tất trả tủ lúc {checkOutVn} (GMT+7). Cảm ơn bạn đã sử dụng SmartLocker!",
+                    $"Locker Returned (Staff Confirmed) – #{bookingInfo.BookingCode}",
+                    $"Your booking #{bookingInfo.BookingCode} (Locker {lockerCode} at {stationName}) was confirmed completed at {checkOutVn} (GMT+7). Thank you for using SmartLocker!",
+                    bookingId: bookingInfo.Id,
+                    deepLink: $"/booking-detail?bookingId={bookingInfo.Id}");
+            }
         }
         return result;
     });
