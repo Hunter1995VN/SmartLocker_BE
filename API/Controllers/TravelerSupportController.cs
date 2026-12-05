@@ -152,7 +152,9 @@ public class TravelerSupportController(ISmartLockerDbContext db, IPickupDelegati
             db.SecurityIncidents.Add(new SecurityIncident { Id = Guid.NewGuid(), IncidentCode = "LF-" + report.Id.ToString("N")[..20],
                 BookingId = booking.Id, LockerId = booking.LockerId.Value, StationId = booking.StationId,
                 ReportedByUserId = UserId, Type = IncidentType.OTHER, Severity = "HIGH", Status = IncidentStatus.OPEN,
-                Description = "Yêu cầu tìm đồ " + report.Id + ": " + report.Description[..Math.Min(report.Description.Length, 800)], CreatedAt = DateTime.UtcNow });
+                Description = "Yêu cầu tìm đồ " + report.Id + ": " + report.Description[..Math.Min(report.Description.Length, 800)],
+                EvidenceImageUrl = request.Photo,
+                CreatedAt = DateTime.UtcNow });
         if (booking.Locker is { BusinessStatus: LockerBusinessStatus.AVAILABLE } locker
             && !await db.Bookings.AnyAsync(b => b.Id != bookingId && b.LockerId == locker.Id
                 && (b.Status == BookingStatus.PENDING_PAYMENT || b.Status == BookingStatus.CONFIRMED || b.Status == BookingStatus.STORED)))
