@@ -77,10 +77,14 @@ public class UserAlertService : IUserAlertService
                 });
             }
 
-            // 2. Email Notification (khi EnableEmail = true — luôn gửi bằng tiếng Anh chuyên nghiệp)
-            if (prefs.EnableEmail && !string.IsNullOrWhiteSpace(user.Email))
+            // 2. Email Notification (khi EnableEmail = true, bỏ qua email ảo khách vãng lai @guest.invalid)
+            var isDeliverableEmail = !string.IsNullOrWhiteSpace(user.Email)
+                && !user.Email.EndsWith("@guest.invalid", StringComparison.OrdinalIgnoreCase);
+
+            if (prefs.EnableEmail && isDeliverableEmail)
             {
-                var (emailSent, emailErr) = await TrySendEmailAsync(user.Email, user.FullName, titleEn, bodyEn, deepLink, notificationType, category, ct);
+                var (emailSent, emailErr) = await TrySendEmailAsync(
+                    user.Email!, user.FullName, localizedTitle, localizedBody, deepLink, notificationType, category, isEn, ct);
                 _db.Notifications.Add(new Notification
                 {
                     Id = Guid.NewGuid(),
@@ -89,8 +93,8 @@ public class UserAlertService : IUserAlertService
                     Channel = "EMAIL",
                     Status = emailSent ? "SENT" : "FAILED",
                     NotificationType = dbType,
-                    Title = titleEn,
-                    Body = bodyEn,
+                    Title = localizedTitle.Length > 200 ? localizedTitle[..200] : localizedTitle,
+                    Body = localizedBody,
                     DeepLink = deepLink,
                     SentAt = emailSent ? now : null,
                     FailedReason = emailErr,
@@ -108,7 +112,8 @@ public class UserAlertService : IUserAlertService
 
     private static string ToDbNotificationType(string notificationType) => notificationType switch
     {
-        "BOOKING_CONFIRMED" or "CHECKIN_REMINDER" or "STORED_CONFIRM" or "EXPIRY_WARNING"
+        "BOOKING_HOLD_15M" or "BOOKING_CONFIRMED" or "CHECKIN_REMINDER" or "STORED_CONFIRM" or "EXPIRY_WARNING"
+            or "BOOKING_EXTENDED" or "BOOKING_CANCELLED" or "BOOKING_EXPIRED"
             or "OVERDUE_START" or "OVERDUE_6H" or "OVERDUE_24H" or "OVERDUE_48H"
             or "OVERDUE_72H_WARNING" or "ABANDON_NOTICE" or "COMPLETED"
             or "INCIDENT_ALERT" or "GENERIC" => notificationType,
@@ -173,6 +178,7 @@ public class UserAlertService : IUserAlertService
         string? deepLink,
         string notificationType,
         UserAlertCategory category,
+        bool isEn,
         CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(_smtp.Username) ||
@@ -196,34 +202,62 @@ public class UserAlertService : IUserAlertService
             msg.Subject = $"[SmartLocker] {title}";
 
             var targetUrl = !string.IsNullOrWhiteSpace(deepLink)
-                ? $"https://www.smartlocker.id.vn{deepLink}"
+                ? (deepLink.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || deepLink.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                    ? deepLink
+                    : $"https://www.smartlocker.id.vn{deepLink}")
                 : "https://www.smartlocker.id.vn";
 
-            var vnTime = DateTime.UtcNow.AddHours(7).ToString("HH:mm dd/MM/yyyy");
-            var safeName = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(fullName) ? "Customer" : fullName);
+            var vnTime = DateTime.UtcNow.AddHours(7).ToString("HH:mm:ss dd/MM/yyyy");
+            var safeName = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(fullName) ? (isEn ? "Customer" : "Quý khách") : fullName);
             var safeTitle = WebUtility.HtmlEncode(title);
             var safeBody = WebUtility.HtmlEncode(body);
             var isWelcome = string.Equals(notificationType, "WELCOME_SYSTEM", StringComparison.OrdinalIgnoreCase);
             var isPromo = string.Equals(notificationType, "PROMO_VOUCHER_NEW", StringComparison.OrdinalIgnoreCase);
-            var badgeText = isWelcome
-                ? "Welcome to SmartLocker"
-                : isPromo
-                    ? "New Promo Voucher"
-                    : category == UserAlertCategory.Security
-                        ? "Account Security Alert"
-                        : "SmartLocker Notification";
-            var greeting = $"Hello {safeName},";
-            var timeLabel = $"Timestamp: {vnTime} (GMT+7)";
-            var btnText = isWelcome
-                ? "Explore SmartLocker Stations"
-                : isPromo
-                    ? "Book a Locker & Apply Code"
-                    : "Open SmartLocker";
+
+            var badgeText = notificationType switch
+            {
+                "BOOKING_HOLD_15M" => isEn ? "15-Minute Locker Hold" : "Giữ chỗ tủ 15 phút – Chờ thanh toán",
+                "STORED_CONFIRM" or "CHECK_IN_STORED" => isEn ? "Luggage Stored Successfully" : "Gửi tủ thành công",
+                "COMPLETED" or "BOOKING_COMPLETED" => isEn ? "Locker Returned Successfully" : "Trả tủ thành công",
+                "BOOKING_CANCELLED" => isEn ? "Booking Cancelled" : "Xác nhận hủy đặt tủ",
+                "BOOKING_EXPIRED" => isEn ? "Hold Expired (15 Minutes)" : "Hết thời gian giữ chỗ 15 phút",
+                "EXPIRY_WARNING" => isEn ? "Rental Expiring Soon" : "Nhắc nhở sắp hết hạn thuê tủ",
+                "BOOKING_EXTENDED" => isEn ? "Rental Extended" : "Gia hạn thời gian thuê thành công",
+                "BOOKING_CONFIRMED" => isEn ? "Payment Confirmed" : "Thanh toán thành công",
+                _ when isWelcome => isEn ? "Welcome to SmartLocker" : "Chào mừng đến với SmartLocker",
+                _ when isPromo => isEn ? "New Promo Voucher" : "Ưu đãi mới từ SmartLocker",
+                _ when category == UserAlertCategory.Security => isEn ? "Account Security Alert" : "Cảnh báo bảo mật tài khoản",
+                _ => isEn ? "SmartLocker Notification" : "Thông báo từ SmartLocker"
+            };
+
+            var greeting = isEn ? $"Hello {safeName}," : $"Xin chào {safeName},";
+            var timeLabel = isEn
+                ? $"Actual time: {vnTime} (GMT+7)"
+                : $"Thời gian thực tế: {vnTime} (GMT+7)";
+
+            var btnText = notificationType switch
+            {
+                "BOOKING_HOLD_15M" => isEn ? "Complete Payment Now" : "Hoàn tất thanh toán ngay",
+                "EXPIRY_WARNING" => isEn ? "Extend Rental / View Booking" : "Gia hạn thêm / Xem đơn tủ",
+                "STORED_CONFIRM" or "CHECK_IN_STORED" => isEn ? "Track Booking & Extend" : "Theo dõi tủ & Gia hạn",
+                "COMPLETED" or "BOOKING_COMPLETED" => isEn ? "View Receipt & Rate Station" : "Xem chi tiết & Đánh giá trạm",
+                "BOOKING_CANCELLED" or "BOOKING_EXPIRED" => isEn ? "View My Bookings" : "Xem lịch sử đặt chỗ",
+                _ when isWelcome => isEn ? "Explore SmartLocker Stations" : "Khám phá trạm SmartLocker",
+                _ when isPromo => isEn ? "Book a Locker & Apply Code" : "Đặt tủ & Áp dụng mã",
+                _ => isEn ? "Open SmartLocker" : "Mở SmartLocker"
+            };
+
             var footerNote = !isWelcome && category == UserAlertCategory.Security
-                ? "If you did not authorize this change, please contact our 24/7 Support Hotline at 1900 1234 or support@smartlocker.vn immediately."
+                ? (isEn
+                    ? "If you did not authorize this change, please contact our 24/7 Support Hotline at 1900 1234 or support@smartlocker.vn immediately."
+                    : "Nếu bạn không thực hiện thay đổi này, vui lòng liên hệ ngay Tổng đài hỗ trợ 24/7: 1900 1234 hoặc support@smartlocker.vn.")
                 : isPromo
-                    ? "You received this offer because promotional alerts are enabled in your SmartLocker notification settings."
-                    : "Need assistance? Contact our 24/7 Support Hotline at 1900 1234 or support@smartlocker.vn.";
+                    ? (isEn
+                        ? "You received this offer because promotional alerts are enabled in your SmartLocker notification settings."
+                        : "Bạn nhận được ưu đãi này vì đang bật thông báo khuyến mãi trong cài đặt SmartLocker.")
+                    : (isEn
+                        ? "Need assistance? Contact our 24/7 Support Hotline at 1900 1234 or support@smartlocker.vn."
+                        : "Cần hỗ trợ? Liên hệ Tổng đài 24/7: 1900 1234 hoặc support@smartlocker.vn.");
 
             msg.Body = new BodyBuilder
             {
