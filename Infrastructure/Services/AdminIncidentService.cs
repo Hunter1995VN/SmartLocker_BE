@@ -14,17 +14,20 @@ public class AdminIncidentService : IAdminIncidentService
     private readonly IAuditLogService _auditLog;
     private readonly IMqttPublishService _mqttPublish;
     private readonly ILogger<AdminIncidentService> _logger;
+    private readonly ILockerNotificationService? _notifications;
 
     public AdminIncidentService(
         ISmartLockerDbContext db,
         IAuditLogService auditLog,
         IMqttPublishService mqttPublish,
-        ILogger<AdminIncidentService> logger)
+        ILogger<AdminIncidentService> logger,
+        ILockerNotificationService? notifications = null)
     {
         _db = db;
         _auditLog = auditLog;
         _mqttPublish = mqttPublish;
         _logger = logger;
+        _notifications = notifications;
     }
 
     public async Task<ApiResponse<List<IncidentDto>>> GetIncidentsAsync(string? status, string? severity)
@@ -123,6 +126,10 @@ public class AdminIncidentService : IAdminIncidentService
 
         _db.SecurityIncidents.Add(incident);
         await _db.SaveChangesAsync();
+        if (_notifications != null)
+        {
+            try { await _notifications.NotifyOpsNotificationsChangedAsync(); } catch { }
+        }
 
         await _auditLog.LogAsync(
             reportedByUserId,

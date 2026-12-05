@@ -43,6 +43,7 @@ public class BookingExpirationJob : BackgroundService
                 var paymentService = scope.ServiceProvider.GetRequiredService<IPaymentService>();
                 var promotionService = scope.ServiceProvider.GetService<IPromotionVoucherService>();
                 var alertService = scope.ServiceProvider.GetService<IUserAlertService>();
+                var lockerNotifications = scope.ServiceProvider.GetService<ILockerNotificationService>();
 
                 var now = DateTime.UtcNow;
 
@@ -57,6 +58,7 @@ public class BookingExpirationJob : BackgroundService
                 {
                     bool hasChanges = false;
                     var expiredBookings = new List<Booking>();
+                    var expiredUserIds = new HashSet<Guid>();
 
                     foreach (var booking in pendingBookings)
                     {
@@ -91,6 +93,7 @@ public class BookingExpirationJob : BackgroundService
                         {
                             booking.Status = BookingStatus.EXPIRED;
                             expiredBookings.Add(booking);
+                            expiredUserIds.Add(booking.UserId);
 
                             var pendingPayments = booking.Payments.Where(p => p.Status == PaymentStatus.PENDING).ToList();
                             foreach (var p in pendingPayments)
@@ -118,6 +121,13 @@ public class BookingExpirationJob : BackgroundService
                     if (hasChanges)
                     {
                         await context.SaveChangesAsync(stoppingToken);
+                        if (lockerNotifications != null && expiredUserIds.Count > 0)
+                        {
+                            foreach (var uid in expiredUserIds)
+                            {
+                                try { await lockerNotifications.NotifyUserNotificationsChangedAsync(uid, stoppingToken); } catch { }
+                            }
+                        }
                     }
 
                     if (promotionService != null && expiredBookings.Count > 0)
