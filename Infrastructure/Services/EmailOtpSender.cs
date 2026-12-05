@@ -69,11 +69,13 @@ public class EmailOtpSender : IOtpSender
             email.To.Add(MailboxAddress.Parse(destination));
             email.Subject = "[SmartLocker] Mã xác thực OTP của bạn";
 
-            email.Body = new BodyBuilder
+            var bodyBuilder = new BodyBuilder
             {
                 TextBody = $"Mã xác thực OTP của bạn là: {code}. Mã có hiệu lực trong 5 phút.",
                 HtmlBody = BuildHtmlTemplate(code)
-            }.ToMessageBody();
+            };
+            EmailBrandHelper.AttachLogo(bodyBuilder);
+            email.Body = bodyBuilder.ToMessageBody();
 
             using var smtp = new SmtpClient();
             await smtp.ConnectAsync(_settings.Host, _settings.Port, MailKit.Security.SecureSocketOptions.StartTls, ct);
@@ -102,7 +104,7 @@ public class EmailOtpSender : IOtpSender
         return $@"
         <html><body style='font-family: Arial; max-width: 480px; margin: 0 auto; padding: 20px;'>
             <div style='background: linear-gradient(135deg, #2563eb, #004ac6); padding: 32px; text-align: center; border-radius: 16px 16px 0 0;'>
-                <img src='https://www.smartlocker.id.vn/logo.png' alt='SmartLocker' width='48' height='48' style='display: block; margin: 0 auto 10px; border-radius: 12px; border: 1.5px solid rgba(255,255,255,0.45); box-shadow: 0 4px 12px rgba(15,23,42,0.22);' />
+                {EmailBrandHelper.LogoImgHtml}
                 <h1 style='color: white; margin: 0;'>SmartLocker</h1>
                 <p style='color: rgba(255,255,255,0.85); margin: 8px 0 0;'>Mã xác thực OTP</p>
             </div>
