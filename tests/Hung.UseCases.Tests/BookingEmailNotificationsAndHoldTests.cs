@@ -556,5 +556,52 @@ public class BookingEmailNotificationsAndHoldTests : IDisposable
         Assert.NotNull(delegation.UsedAt);
     }
 
+    [Fact]
+    public async Task CreateBookingRejectsInvalidScheduleTimestamps()
+    {
+        using var scope = _services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+        var station = await db.Stations.SingleAsync(s => s.Id == _stationId);
+        station.OpensAt = new TimeOnly(8, 0);
+        station.ClosesAt = new TimeOnly(22, 0);
+        await db.SaveChangesAsync();
+
+        var bookingService = scope.ServiceProvider.GetRequiredService<IBookingService>();
+        var now = DateTime.UtcNow;
+
+        // 1. Giờ bắt đầu trong quá khứ
+        var pastRes = await bookingService.CreateBookingAsync(_userA, new CreateBookingRequest
+        {
+            StationId = _stationId,
+            Size = "M",
+            StartAt = now.AddHours(-1),
+            EndAt = now.AddHours(2)
+        });
+        Assert.False(pastRes.Success);
+
+        // 2. Đặt trước quá 30 ngày
+        var farRes = await bookingService.CreateBookingAsync(_userA, new CreateBookingRequest
+        {
+            StationId = _stationId,
+            Size = "M",
+            StartAt = now.AddDays(31),
+            EndAt = now.AddDays(31).AddHours(2)
+        });
+        Assert.False(farRes.Success);
+
+        // 3. Giờ đến nằm ngoài giờ mở cửa của trạm (03:00 GMT+7 = 20:00 UTC hôm trước)
+        var tomorrowVn = DateTime.UtcNow.AddHours(7).Date.AddDays(1);
+        var outsideUtc = DateTime.SpecifyKind(tomorrowVn.AddHours(3).AddHours(-7), DateTimeKind.Utc);
+        var outsideRes = await bookingService.CreateBookingAsync(_userA, new CreateBookingRequest
+        {
+            StationId = _stationId,
+            Size = "M",
+            StartAt = outsideUtc,
+            EndAt = outsideUtc.AddHours(2)
+        });
+        Assert.False(outsideRes.Success);
+        Assert.Contains("ngoài giờ hoạt động", outsideRes.Message);
+    }
+
     public void Dispose() => _services.Dispose();
 }
