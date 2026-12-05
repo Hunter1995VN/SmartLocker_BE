@@ -43,7 +43,7 @@ public class EmailPickupDelegationNotifier(IOptionsSnapshot<SmtpSettings> option
             var safeBooking = WebUtility.HtmlEncode(bookingCode);
             var expiresText = $"{vietnam:HH:mm dd/MM/yyyy} (GMT+7)";
 
-            message.Body = new BodyBuilder
+            var bodyBuilder = new BodyBuilder
             {
                 TextBody =
                     $"SmartLocker — Delegated Pickup Authorization\n\n" +
@@ -58,7 +58,7 @@ public class EmailPickupDelegationNotifier(IOptionsSnapshot<SmtpSettings> option
                 HtmlBody = $@"
 <div style=""font-family: 'Segoe UI', Arial, sans-serif; max-width: 560px; margin: 0 auto; background: #f8f9ff; padding: 20px; border-radius: 16px;"">
   <div style=""background: linear-gradient(135deg, #2563eb, #004ac6); padding: 28px 24px; text-align: center; border-radius: 16px 16px 0 0;"">
-    <img src=""https://www.smartlocker.id.vn/logo.png"" alt=""SmartLocker"" width=""48"" height=""48"" style=""display: block; margin: 0 auto 10px; border-radius: 12px; border: 1.5px solid rgba(255,255,255,0.45); box-shadow: 0 4px 12px rgba(15,23,42,0.22);"" />
+    {EmailBrandHelper.LogoImgHtml}
     <h1 style=""color: #ffffff; margin: 0; font-size: 24px; letter-spacing: -0.3px;"">SmartLocker</h1>
     <p style=""color: rgba(255,255,255,0.88); margin: 6px 0 0; font-size: 13px; font-weight: 600;"">Delegated Pickup Authorization</p>
   </div>
@@ -109,7 +109,9 @@ public class EmailPickupDelegationNotifier(IOptionsSnapshot<SmtpSettings> option
     <p style=""margin: 0; color: #94a3b8; font-size: 11px; text-align: center;"">&copy; 2026 SmartLocker. Smart Luggage Storage Network.</p>
   </div>
 </div>"
-            }.ToMessageBody();
+            };
+            EmailBrandHelper.AttachLogo(bodyBuilder);
+            message.Body = bodyBuilder.ToMessageBody();
 
             using var smtp = new SmtpClient();
             await smtp.ConnectAsync(settings.Host, settings.Port, MailKit.Security.SecureSocketOptions.StartTls, ct);
