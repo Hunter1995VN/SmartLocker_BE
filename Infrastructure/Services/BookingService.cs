@@ -420,8 +420,27 @@ public class BookingService : IBookingService
 
             if (existingPendingPayment != null)
             {
-                if (existingPendingPayment.CreatedAt >= DateTime.UtcNow.AddMinutes(-15) && !string.IsNullOrEmpty(existingPendingPayment.PaymentLink))
+                string? cachedQr = null;
+                string? cachedAccNum = null;
+                string? cachedAccName = null;
+                string? cachedBin = null;
+                if (!string.IsNullOrEmpty(existingPendingPayment.WebhookPayload))
                 {
+                    try
+                    {
+                        var cachedJson = System.Text.Json.JsonDocument.Parse(existingPendingPayment.WebhookPayload).RootElement;
+                        if (cachedJson.TryGetProperty("QrCode", out var qrEl)) cachedQr = qrEl.GetString();
+                        if (cachedJson.TryGetProperty("AccountNumber", out var anEl)) cachedAccNum = anEl.GetString();
+                        if (cachedJson.TryGetProperty("AccountName", out var anmEl)) cachedAccName = anmEl.GetString();
+                        if (cachedJson.TryGetProperty("Bin", out var binEl)) cachedBin = binEl.GetString();
+                    }
+                    catch { /* ignore malformed payload */ }
+                }
+
+                if (existingPendingPayment.CreatedAt >= DateTime.UtcNow.AddMinutes(-15)
+                    && !string.IsNullOrEmpty(existingPendingPayment.PaymentLink))
+                {
+                    long.TryParse(existingPendingPayment.OrderCode, out var existingOrderCode);
                     _logger.LogInformation("TC_BKO_20: Reusing existing pending extension payment for booking {BookingId}, orderCode {OrderCode}", 
                         booking.Id, existingPendingPayment.OrderCode);
                     return ApiResponse<CreateBookingResponse>.SuccessResponse(new CreateBookingResponse
@@ -429,11 +448,21 @@ public class BookingService : IBookingService
                         BookingId = booking.Id,
                         BookingCode = booking.BookingCode,
                         Amount = existingPendingPayment.Amount,
-                        PaymentUrl = existingPendingPayment.PaymentLink
+                        PaymentUrl = existingPendingPayment.PaymentLink,
+                        PaymentExpiresAt = existingPendingPayment.ExpiresAt ?? existingPendingPayment.CreatedAt.AddMinutes(15),
+                        QrCode = cachedQr,
+                        AccountNumber = cachedAccNum,
+                        AccountName = cachedAccName,
+                        Bin = cachedBin,
+                        OrderCode = existingOrderCode
                     }, "Đã có yêu cầu thanh toán gia hạn đang chờ xử lý. Đang chuyển hướng...");
                 }
                 else
                 {
+                    if (long.TryParse(existingPendingPayment.OrderCode, out var staleCode))
+                    {
+                        await _paymentGateway.CancelPaymentLinkAsync(staleCode, "Replaced stale extension payment");
+                    }
                     existingPendingPayment.Status = PaymentStatus.EXPIRED;
                     await _context.SaveChangesAsync();
                 }
@@ -449,7 +478,9 @@ public class BookingService : IBookingService
             var amount = await _pricingService.CalculateExtensionPriceAsync(booking, request.NewEndAt);
             if (booking.IsOverdue) amount += _pricingService.CalculateOverdueFee(booking, policy);
 
-            var orderCode = long.Parse(DateTime.UtcNow.ToString("yyMMddHHmm") + new Random().Next(1000, 9999).ToString());
+            var now = DateTime.UtcNow;
+            var expiresAt = now.AddMinutes(15);
+            var orderCode = long.Parse(now.ToString("yyMMddHHmm") + new Random().Next(1000, 9999).ToString());
             var payment = new Payment
             {
                 BookingId = booking.Id,
@@ -457,17 +488,27 @@ public class BookingService : IBookingService
                 Status = PaymentStatus.PENDING,
                 Amount = amount,
                 OrderCode = orderCode.ToString(),
+                ExpiresAt = expiresAt,
+                CreatedAt = now,
                 Gateway = "PAYOS",
-                WebhookPayload = $"{{\"NewEndAt\":\"{request.NewEndAt:O}\"}}"
+                WebhookPayload = System.Text.Json.JsonSerializer.Serialize(new { NewEndAt = request.NewEndAt })
             };
             _context.Payments.Add(payment);
             await _context.SaveChangesAsync();
 
-            var (checkoutUrl, paymentLinkId) = await _paymentGateway.CreatePaymentLinkAsync(
+            var paymentResult = await _paymentGateway.CreatePaymentLinkAsync(
                 orderCode, (int)amount, $"Gia han {booking.BookingCode}", "", "");
 
-            payment.PaymentLink = checkoutUrl;
-            payment.GatewayTxnId = paymentLinkId;
+            payment.PaymentLink = paymentResult.CheckoutUrl;
+            payment.GatewayTxnId = paymentResult.PaymentLinkId;
+            payment.WebhookPayload = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                NewEndAt = request.NewEndAt,
+                paymentResult.QrCode,
+                paymentResult.AccountNumber,
+                paymentResult.AccountName,
+                paymentResult.Bin
+            });
             await _context.SaveChangesAsync();
 
             return ApiResponse<CreateBookingResponse>.SuccessResponse(new CreateBookingResponse
@@ -475,7 +516,13 @@ public class BookingService : IBookingService
                 BookingId = booking.Id,
                 BookingCode = booking.BookingCode,
                 Amount = amount,
-                PaymentUrl = checkoutUrl
+                PaymentUrl = paymentResult.CheckoutUrl,
+                PaymentExpiresAt = expiresAt,
+                QrCode = paymentResult.QrCode,
+                AccountNumber = paymentResult.AccountNumber,
+                AccountName = paymentResult.AccountName,
+                Bin = paymentResult.Bin,
+                OrderCode = orderCode
             }, "Tạo link thanh toán gia hạn thành công.");
         }
         finally
