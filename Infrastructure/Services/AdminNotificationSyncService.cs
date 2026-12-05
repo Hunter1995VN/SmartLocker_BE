@@ -185,6 +185,28 @@ public static class AdminNotificationSyncService
             }
         }
 
+        // 5b. Yêu cầu hoàn tiền tự động phát sinh từ khách hủy đơn (PaymentKind.REFUND + PENDING)
+        var pendingCancelRefunds = await db.Payments.AsNoTracking()
+            .Include(p => p.Booking)
+                .ThenInclude(b => b.User)
+            .Where(p => p.Kind == PaymentKind.REFUND && p.Status == PaymentStatus.PENDING)
+            .OrderByDescending(p => p.CreatedAt)
+            .Take(6)
+            .ToListAsync();
+
+        foreach (var pr in pendingCancelRefunds)
+        {
+            var bkCode = pr.Booking?.BookingCode ?? "";
+            var cusName = pr.Booking?.User?.FullName ?? "Khách hàng";
+            TryAdd(
+                $"/admin?menu=refund-requests&ref={pr.Id}",
+                "GENERIC",
+                $"Yêu cầu hoàn tiền đơn hủy: #{bkCode}",
+                $"Mã hoàn {pr.OrderCode} · Khách {cusName} · Số tiền {pr.Amount:N0}đ đang chờ Admin duyệt.",
+                pr.CreatedAt,
+                pr.BookingId);
+        }
+
         // 6. Yêu cầu tìm đồ thất lạc đang mở
         var lostItems = await db.LostItemReports.AsNoTracking()
             .Include(x => x.Booking)
@@ -341,6 +363,8 @@ public static class AdminNotificationSyncService
             return "ADMIN_LOCKER_ALERT";
         if (link.Contains("menu=abandoned", StringComparison.OrdinalIgnoreCase))
             return "ADMIN_ABANDONED";
+        if (link.Contains("menu=refund-requests", StringComparison.OrdinalIgnoreCase))
+            return "ADMIN_REFUND_REQUEST";
         if (link.Contains("menu=refunds", StringComparison.OrdinalIgnoreCase))
             return "ADMIN_MANUAL_REFUND";
         if (link.Contains("menu=reviews", StringComparison.OrdinalIgnoreCase))
@@ -362,6 +386,7 @@ public static class AdminNotificationSyncService
             "ADMIN_DEVICE_OFFLINE" => (n.Title.Replace("Thiết bị IoT ", "IoT Device ").Replace(" mất kết nối", " offline"), n.Body),
             "ADMIN_LOCKER_ALERT" => (n.Title.Replace("Ngăn tủ ", "Locker "), n.Body),
             "ADMIN_ABANDONED" => (n.Title.Replace("Chờ Admin duyệt 4 mắt: ", "Pending 4-eyes approval: ").Replace("Hồ sơ hành lý quá hạn 72h: ", "72h abandoned luggage: "), n.Body),
+            "ADMIN_REFUND_REQUEST" => (n.Title.Replace("Yêu cầu hoàn tiền đơn hủy: ", "Pending cancellation refund: "), n.Body),
             "ADMIN_MANUAL_REFUND" => (n.Title.Replace("Chờ Admin duyệt hoàn tiền: ", "Pending refund approval: ").Replace("Phiếu hoàn tiền chờ duyệt: ", "Pending refund request: "), n.Body),
             "ADMIN_REVIEW_REPORT" => ("Station review report pending moderation", n.Body),
             "ADMIN_MAINTENANCE" => (n.Title.Replace("Phiếu bảo trì được giao: ", "Assigned maintenance ticket: ").Replace("Phiếu bảo trì ", "Maintenance ticket "), n.Body),
