@@ -484,5 +484,77 @@ public class BookingEmailNotificationsAndHoldTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task DelegationPinAcceptsSpacesOnCheckoutAndExplainsWrongModeOnCheckIn()
+    {
+        var mqtt = new Mock<IMqttPublishService>();
+        mqtt.Setup(m => m.PublishUnlockCommandAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<int>()))
+            .ReturnsAsync(true);
+
+        using var scope = _services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+        var locker = await db.Lockers.SingleAsync(l => l.Id == _lockerId);
+        locker.BusinessStatus = LockerBusinessStatus.OCCUPIED;
+        locker.DoorState = "CLOSED";
+
+        var booking = new Booking
+        {
+            Id = Guid.NewGuid(),
+            BookingCode = "BK-DEL-1",
+            UserId = _userA,
+            StationId = _stationId,
+            LockerId = _lockerId,
+            PricingPolicyId = _policyId,
+            Size = LockerSize.M,
+            Status = BookingStatus.STORED,
+            StartAt = DateTime.UtcNow.AddHours(-1),
+            EndAt = DateTime.UtcNow.AddHours(2),
+            AccessCredential = new AccessCredential
+            {
+                Id = Guid.NewGuid(),
+                AccessCodeHash = OnlineTicket.HashPin("11223344"),
+                IsActive = true
+            }
+        };
+        var delegation = new PickupDelegation
+        {
+            Id = Guid.NewGuid(),
+            BookingId = booking.Id,
+            Contact = "friend@gmail.com",
+            PinHash = OnlineTicket.HashPin("89515429"),
+            ExpiresAt = DateTime.UtcNow.AddMinutes(30)
+        };
+        db.Bookings.Add(booking);
+        db.PickupDelegations.Add(delegation);
+        await db.SaveChangesAsync();
+
+        var kiosk = new KioskService(
+            db,
+            mqtt.Object,
+            _signalR.Object,
+            _pricing.Object,
+            NullLogger<KioskService>.Instance);
+
+        // 1. Nhập nhầm ở màn hình Check-in -> báo rõ đây là mã ủy quyền lấy đồ
+        var checkInRes = await kiosk.CheckInAsync(new Application.DTOs.Kiosk.KioskCheckInRequest
+        {
+            StationId = _stationId,
+            CredentialType = "ACCESS_CODE",
+            Payload = "8951 5429"
+        });
+        Assert.False(checkInRes.Success);
+        Assert.Contains("ủy quyền", checkInRes.Message);
+
+        // 2. Nhập đúng ở màn hình Check-out (kể cả có dấu cách copy từ Gmail) -> mở tủ thành công
+        var checkOutRes = await kiosk.CheckOutAsync(new Application.DTOs.Kiosk.KioskCheckOutRequest
+        {
+            StationId = _stationId,
+            CredentialType = "ACCESS_CODE",
+            Payload = "8951 5429"
+        });
+        Assert.True(checkOutRes.Success);
+        Assert.NotNull(delegation.UsedAt);
+    }
+
     public void Dispose() => _services.Dispose();
 }
