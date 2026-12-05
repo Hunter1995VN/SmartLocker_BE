@@ -20,15 +20,18 @@ public class UserAlertService : IUserAlertService
     private readonly ISmartLockerDbContext _db;
     private readonly SmtpSettings _smtp;
     private readonly ILogger<UserAlertService> _logger;
+    private readonly ILockerNotificationService? _notifications;
 
     public UserAlertService(
         ISmartLockerDbContext db,
         IOptionsSnapshot<SmtpSettings> smtp,
-        ILogger<UserAlertService> logger)
+        ILogger<UserAlertService> logger,
+        ILockerNotificationService? notifications = null)
     {
         _db = db;
         _smtp = smtp.Value;
         _logger = logger;
+        _notifications = notifications;
     }
 
     public async Task NotifyUserAsync(
@@ -103,6 +106,12 @@ public class UserAlertService : IUserAlertService
             }
 
             await _db.SaveChangesAsync(ct);
+
+            if (_notifications != null && (category == UserAlertCategory.Security || category == UserAlertCategory.OverduePenalty || prefs.EnableWebPush))
+            {
+                try { await _notifications.NotifyUserNotificationsChangedAsync(userId, ct); }
+                catch { /* SignalR push is best-effort; polling recovers */ }
+            }
         }
         catch (Exception ex)
         {

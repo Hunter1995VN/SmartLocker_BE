@@ -11,7 +11,7 @@ namespace API.Controllers;
 
 [ApiController, Route("api/station-reviews")]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
-public class StationReviewsController(ISmartLockerDbContext db) : ControllerBase
+public class StationReviewsController(ISmartLockerDbContext db, ILockerNotificationService? notifications = null) : ControllerBase
 {
     private const int PageSize = 3;
     private Guid? ViewerId => Guid.TryParse(User.FindFirstValue("uid") ?? User.FindFirstValue(ClaimTypes.NameIdentifier), out var id)
@@ -60,7 +60,14 @@ public class StationReviewsController(ISmartLockerDbContext db) : ControllerBase
         {
             Id = Guid.NewGuid(), ReviewId = id, ReporterId = reporterId, Reason = reason, CreatedAt = DateTime.UtcNow
         });
-        try { await db.SaveChangesAsync(ct); }
+        try
+        {
+            await db.SaveChangesAsync(ct);
+            if (notifications != null)
+            {
+                try { await notifications.NotifyOpsNotificationsChangedAsync(ct); } catch { }
+            }
+        }
         catch (DbUpdateException ex) when (ex.InnerException is SqlException { Number: 2601 or 2627 })
         {
             // A concurrent request from the same account already saved the report.

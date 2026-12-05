@@ -14,7 +14,7 @@ namespace API.Controllers;
 [ApiController, Authorize]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 [Route("api/bookings/{bookingId:guid}/support")]
-public class TravelerSupportController(ISmartLockerDbContext db, IPickupDelegationNotifier delegationNotifier) : ControllerBase
+public class TravelerSupportController(ISmartLockerDbContext db, IPickupDelegationNotifier delegationNotifier, ILockerNotificationService? notifications = null) : ControllerBase
 {
     private Guid UserId => Guid.TryParse(User.FindFirstValue("uid") ?? User.FindFirstValue(ClaimTypes.NameIdentifier), out var id) ? id : Guid.Empty;
     private Task<Booking?> Owned(Guid id) => db.Bookings.Include(b => b.Locker).FirstOrDefaultAsync(b => b.Id == id && b.UserId == UserId);
@@ -160,7 +160,12 @@ public class TravelerSupportController(ISmartLockerDbContext db, IPickupDelegati
             locker.BusinessStatus = LockerBusinessStatus.BLOCKED;
             locker.Notes = "Lost item inspection: " + report.Id;
         }
-        await db.SaveChangesAsync(); return Ok(new { report.Id, report.Status });
+        await db.SaveChangesAsync();
+        if (notifications != null)
+        {
+            try { await notifications.NotifyOpsNotificationsChangedAsync(); } catch { }
+        }
+        return Ok(new { report.Id, report.Status });
     }
 
     [HttpPost("review")]

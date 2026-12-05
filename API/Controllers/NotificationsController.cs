@@ -21,10 +21,12 @@ using System.Text.Json;
 public class NotificationsController : ControllerBase
 {
     private readonly ISmartLockerDbContext _db;
+    private readonly ILockerNotificationService? _notifications;
 
-    public NotificationsController(ISmartLockerDbContext db)
+    public NotificationsController(ISmartLockerDbContext db, ILockerNotificationService? notifications = null)
     {
         _db = db;
+        _notifications = notifications;
     }
 
     private Guid GetUserId()
@@ -313,6 +315,10 @@ public class NotificationsController : ControllerBase
             notif.ReadAt = DateTime.UtcNow;
             notif.Status = "READ";
             await _db.SaveChangesAsync();
+            if (_notifications != null)
+            {
+                try { await _notifications.NotifyUserNotificationsChangedAsync(userId); } catch { }
+            }
         }
 
         return Ok(ApiResponse<object>.SuccessResponse(new { id = notif.Id, readAt = notif.ReadAt }));
@@ -340,7 +346,13 @@ public class NotificationsController : ControllerBase
         }
 
         if (unread.Count > 0)
+        {
             await _db.SaveChangesAsync();
+            if (_notifications != null)
+            {
+                try { await _notifications.NotifyUserNotificationsChangedAsync(userId); } catch { }
+            }
+        }
 
         return Ok(ApiResponse<object>.SuccessResponse(new { markedCount = unread.Count }));
     }
