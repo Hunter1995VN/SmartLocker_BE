@@ -58,7 +58,7 @@ public class EmailPickupDelegationNotifier(IOptionsSnapshot<SmtpSettings> option
                 HtmlBody = $@"
 <div style=""font-family: 'Segoe UI', Arial, sans-serif; max-width: 560px; margin: 0 auto; background: #f8f9ff; padding: 20px; border-radius: 16px;"">
   <div style=""background: linear-gradient(135deg, #2563eb, #004ac6); padding: 28px 24px; text-align: center; border-radius: 16px 16px 0 0;"">
-    <div style=""display: inline-block; width: 44px; height: 44px; line-height: 44px; border-radius: 12px; background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.28); font-size: 22px; margin-bottom: 10px;"">&#128274;</div>
+    <img src=""https://www.smartlocker.id.vn/logo.png"" alt=""SmartLocker"" width=""48"" height=""48"" style=""display: block; margin: 0 auto 10px; border-radius: 12px;"" />
     <h1 style=""color: #ffffff; margin: 0; font-size: 24px; letter-spacing: -0.3px;"">SmartLocker</h1>
     <p style=""color: rgba(255,255,255,0.88); margin: 6px 0 0; font-size: 13px; font-weight: 600;"">Delegated Pickup Authorization</p>
   </div>
