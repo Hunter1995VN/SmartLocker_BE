@@ -77,14 +77,14 @@ public class UserAlertService : IUserAlertService
                 });
             }
 
-            // 2. Email Notification (khi EnableEmail = true, bỏ qua email ảo khách vãng lai @guest.invalid)
+            // 2. Email Notification (khi EnableEmail = true — luôn gửi bằng tiếng Anh, bỏ qua email ảo @guest.invalid)
             var isDeliverableEmail = !string.IsNullOrWhiteSpace(user.Email)
                 && !user.Email.EndsWith("@guest.invalid", StringComparison.OrdinalIgnoreCase);
 
             if (prefs.EnableEmail && isDeliverableEmail)
             {
                 var (emailSent, emailErr) = await TrySendEmailAsync(
-                    user.Email!, user.FullName, localizedTitle, localizedBody, deepLink, notificationType, category, isEn, ct);
+                    user.Email!, user.FullName, titleEn, bodyEn, deepLink, notificationType, category, isEn: true, ct);
                 _db.Notifications.Add(new Notification
                 {
                     Id = Guid.NewGuid(),
@@ -93,8 +93,8 @@ public class UserAlertService : IUserAlertService
                     Channel = "EMAIL",
                     Status = emailSent ? "SENT" : "FAILED",
                     NotificationType = dbType,
-                    Title = localizedTitle.Length > 200 ? localizedTitle[..200] : localizedTitle,
-                    Body = localizedBody,
+                    Title = titleEn.Length > 200 ? titleEn[..200] : titleEn,
+                    Body = bodyEn,
                     DeepLink = deepLink,
                     SentAt = emailSent ? now : null,
                     FailedReason = emailErr,
