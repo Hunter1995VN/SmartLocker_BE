@@ -1,0 +1,427 @@
+namespace Hung.UseCases.Tests;
+
+using System.Text.Json;
+using Application.DTOs.Booking;
+using Application.DTOs.Payment;
+using Application.Interfaces;
+using Domain.Entities;
+using Domain.Enums;
+using Infrastructure.BackgroundJobs;
+using Infrastructure.Mqtt;
+using Infrastructure.Persistence;
+using Infrastructure.Services;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using Xunit;
+
+public class BookingEmailNotificationsAndHoldTests : IDisposable
+{
+    private readonly ServiceProvider _services;
+    private readonly Mock<IPaymentGatewayService> _gateway = new();
+    private readonly Mock<IUserAlertService> _alert = new();
+    private readonly Mock<IOfflineTicketService> _offline = new();
+    private readonly Mock<ILockerNotificationService> _signalR = new();
+    private readonly Mock<IAccessPinProtector> _protector = new();
+    private readonly Mock<IPricingService> _pricing = new();
+    private readonly Guid _stationId = Guid.NewGuid();
+    private readonly Guid _deviceId = Guid.NewGuid();
+    private readonly Guid _lockerId = Guid.NewGuid();
+    private readonly Guid _policyId = Guid.NewGuid();
+    private readonly Guid _userA = Guid.NewGuid();
+    private readonly Guid _userB = Guid.NewGuid();
+
+    public BookingEmailNotificationsAndHoldTests()
+    {
+        var dbName = Guid.NewGuid().ToString();
+        var services = new ServiceCollection();
+        services.AddDbContext<SmartLockerDbContext>(opts => opts.UseInMemoryDatabase(dbName));
+        services.AddScoped<ISmartLockerDbContext>(sp => sp.GetRequiredService<SmartLockerDbContext>());
+        services.AddSingleton(_gateway.Object);
+        services.AddSingleton(_alert.Object);
+        services.AddSingleton(_offline.Object);
+        services.AddSingleton(_signalR.Object);
+        services.AddSingleton(_protector.Object);
+        services.AddSingleton(_pricing.Object);
+        services.AddSingleton<ILogger<BookingService>>(NullLogger<BookingService>.Instance);
+        services.AddSingleton<ILogger<PaymentService>>(NullLogger<PaymentService>.Instance);
+        services.AddSingleton<ILogger<DoorEventHandler>>(NullLogger<DoorEventHandler>.Instance);
+        services.AddScoped<IPaymentService, PaymentService>();
+        services.AddScoped<IBookingService, BookingService>();
+        services.AddScoped<DoorEventHandler>();
+
+        _protector.Setup(x => x.Protect(It.IsAny<Guid>(), It.IsAny<string>())).Returns<Guid, string>((_, p) => "p:" + p);
+        _gateway.Setup(x => x.CreatePaymentLinkAsync(It.IsAny<long>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
+            .ReturnsAsync(new PaymentLinkResult { CheckoutUrl = "https://payos.test/checkout", PaymentLinkId = "pl_1" });
+        _gateway.Setup(x => x.CancelPaymentLinkAsync(It.IsAny<long>(), It.IsAny<string>())).ReturnsAsync(true);
+
+        _services = services.BuildServiceProvider();
+        SeedBaseData();
+    }
+
+    private void SeedBaseData()
+    {
+        using var scope = _services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+        var station = new Station { Id = _stationId, Name = "Trạm Đà Nẵng", Address = "Hải Châu", Status = StationStatus.ACTIVE };
+        var device = new IoTDevice
+        {
+            Id = _deviceId,
+            StationId = _stationId,
+            DeviceCode = "ESP32-TEST-01",
+            ConnectivityStatus = "ONLINE",
+            LastSeenAt = DateTime.UtcNow
+        };
+        var policy = new PricingPolicy
+        {
+            Id = _policyId,
+            StationId = _stationId,
+            Size = LockerSize.M,
+            BlockHours = 1,
+            PricePerBlock = 20000,
+            MinHours = 1,
+            MaxHours = 24
+        };
+        var locker = new Locker
+        {
+            Id = _lockerId,
+            StationId = _stationId,
+            IoTDeviceId = _deviceId,
+            LockerCode = "M-01",
+            Size = LockerSize.M,
+            BusinessStatus = LockerBusinessStatus.AVAILABLE,
+            HealthStatus = LockerHealthStatus.HEALTHY,
+            DoorState = "CLOSED"
+        };
+        var u1 = new User { Id = _userA, FullName = "Nguyễn Văn A", Email = "usera@gmail.com", Status = UserStatus.ACTIVE };
+        var u2 = new User { Id = _userB, FullName = "Trần Thị B", Email = "userb@gmail.com", Status = UserStatus.ACTIVE };
+        db.Stations.Add(station);
+        db.IoTDevices.Add(device);
+        db.PricingPolicies.Add(policy);
+        db.Lockers.Add(locker);
+        db.Users.AddRange(u1, u2);
+        db.SaveChanges();
+
+        _pricing.Setup(p => p.GetActivePolicyAsync(_stationId, LockerSize.M)).ReturnsAsync(policy);
+        _pricing.Setup(p => p.CalculateBookingPriceAsync(_stationId, LockerSize.M, It.IsAny<DateTime>(), It.IsAny<DateTime>())).ReturnsAsync(60000m);
+        _pricing.Setup(p => p.CalculateRefundAmount(It.IsAny<Booking>())).Returns(0m);
+    }
+
+    [Fact]
+    public async Task CreateBookingHoldsFor15MinutesBlocksOtherUserAndSendsNotification()
+    {
+        using var scope = _services.CreateScope();
+        var bookingService = scope.ServiceProvider.GetRequiredService<IBookingService>();
+
+        var now = DateTime.UtcNow;
+        var resA = await bookingService.CreateBookingAsync(_userA, new CreateBookingRequest
+        {
+            StationId = _stationId,
+            Size = "M",
+            StartAt = now,
+            EndAt = now.AddHours(3)
+        });
+
+        Assert.True(resA.Success);
+        Assert.NotNull(resA.Data);
+        Assert.InRange(resA.Data!.PaymentExpiresAt, now.AddMinutes(14), now.AddMinutes(16));
+
+        // User B không thể đặt khi tủ đang trong 15 phút giữ chỗ
+        var resB = await bookingService.CreateBookingAsync(_userB, new CreateBookingRequest
+        {
+            StationId = _stationId,
+            Size = "M",
+            StartAt = now,
+            EndAt = now.AddHours(2)
+        });
+        Assert.False(resB.Success);
+
+        _alert.Verify(a => a.NotifyUserAsync(
+            _userA,
+            UserAlertCategory.BookingConfirm,
+            "BOOKING_HOLD_15M",
+            It.Is<string>(t => t.Contains("15 phút")),
+            It.Is<string>(b => b.Contains("15 phút") && b.Contains("thanh toán")),
+            It.IsAny<string>(),
+            It.IsAny<string>(),
+            resA.Data.BookingId,
+            It.IsAny<string?>(),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task CancelBookingNotifiesUserWithRealTimeTimestamp()
+    {
+        using var scope = _services.CreateScope();
+        var bookingService = scope.ServiceProvider.GetRequiredService<IBookingService>();
+
+        var now = DateTime.UtcNow;
+        var created = await bookingService.CreateBookingAsync(_userA, new CreateBookingRequest
+        {
+            StationId = _stationId,
+            Size = "M",
+            StartAt = now,
+            EndAt = now.AddHours(2)
+        });
+        Assert.True(created.Success);
+
+        var cancelled = await bookingService.CancelBookingAsync(_userA, created.Data!.BookingId, new CancelBookingRequest
+        {
+            Reason = "Thay đổi lịch trình"
+        });
+        Assert.True(cancelled.Success);
+        Assert.Equal("CANCELLED", cancelled.Data!.Status);
+
+        _alert.Verify(a => a.NotifyUserAsync(
+            _userA,
+            UserAlertCategory.BookingConfirm,
+            "BOOKING_CANCELLED",
+            It.Is<string>(t => t.Contains("hủy")),
+            It.Is<string>(b => b.Contains("GMT+7") && b.Contains("Thay đổi lịch trình")),
+            It.IsAny<string>(),
+            It.IsAny<string>(),
+            created.Data.BookingId,
+            It.IsAny<string?>(),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task DoorEventHandlerSendsStoredAndReturnedAlertsWithRealTimestamps()
+    {
+        Guid bookingId;
+        var openAt = DateTimeOffset.UtcNow.AddSeconds(-20);
+        var closeAt = DateTimeOffset.UtcNow.AddSeconds(-10);
+
+        using (var scope = _services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+            var locker = await db.Lockers.SingleAsync(l => l.Id == _lockerId);
+            locker.BusinessStatus = LockerBusinessStatus.RESERVED;
+            locker.DoorState = "OPEN";
+            locker.LastDoorEventAt = openAt.UtcDateTime;
+
+            var booking = new Booking
+            {
+                Id = Guid.NewGuid(),
+                BookingCode = "BK-DOOR-1",
+                UserId = _userA,
+                StationId = _stationId,
+                LockerId = _lockerId,
+                Size = LockerSize.M,
+                Status = BookingStatus.CONFIRMED,
+                StartAt = openAt.UtcDateTime,
+                EndAt = openAt.UtcDateTime.AddHours(2),
+                CheckedInAt = openAt.UtcDateTime.AddSeconds(-5),
+                BaseAmount = 40000
+            };
+            db.Bookings.Add(booking);
+            await db.SaveChangesAsync();
+            bookingId = booking.Id;
+        }
+
+        // 1. Đóng cửa gửi tủ -> STORED_CONFIRM
+        using (var scope = _services.CreateScope())
+        {
+            var handler = scope.ServiceProvider.GetRequiredService<DoorEventHandler>();
+            var payload = JsonSerializer.Serialize(new
+            {
+                schemaVersion = 1,
+                eventId = Guid.NewGuid(),
+                deviceCode = "ESP32-TEST-01",
+                lockerId = _lockerId,
+                doorState = "CLOSED",
+                occurredAt = closeAt
+            });
+            await handler.HandleAsync("smartlocker/devices/ESP32-TEST-01/door", payload, false, CancellationToken.None);
+        }
+
+        _alert.Verify(a => a.NotifyUserAsync(
+            _userA,
+            UserAlertCategory.BookingConfirm,
+            "STORED_CONFIRM",
+            It.Is<string>(t => t.Contains("Gửi tủ thành công")),
+            It.Is<string>(b => b.Contains("M-01") && b.Contains("GMT+7")),
+            It.IsAny<string>(),
+            It.IsAny<string>(),
+            bookingId,
+            It.IsAny<string?>(),
+            It.IsAny<CancellationToken>()), Times.Once);
+
+        // 2. Mở & đóng cửa trả tủ -> COMPLETED
+        var pickupOpen = DateTimeOffset.UtcNow.AddSeconds(-5);
+        var pickupClose = DateTimeOffset.UtcNow.AddSeconds(-1);
+        using (var scope = _services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+            var locker = await db.Lockers.SingleAsync(l => l.Id == _lockerId);
+            var booking = await db.Bookings.SingleAsync(b => b.Id == bookingId);
+            booking.CheckedOutAt = pickupOpen.UtcDateTime.AddSeconds(-1);
+            locker.DoorState = "OPEN";
+            locker.LastDoorEventAt = pickupOpen.UtcDateTime;
+            await db.SaveChangesAsync();
+
+            var handler = scope.ServiceProvider.GetRequiredService<DoorEventHandler>();
+            var payload = JsonSerializer.Serialize(new
+            {
+                schemaVersion = 1,
+                eventId = Guid.NewGuid(),
+                deviceCode = "ESP32-TEST-01",
+                lockerId = _lockerId,
+                doorState = "CLOSED",
+                occurredAt = pickupClose
+            });
+            await handler.HandleAsync("smartlocker/devices/ESP32-TEST-01/door", payload, false, CancellationToken.None);
+        }
+
+        _alert.Verify(a => a.NotifyUserAsync(
+            _userA,
+            UserAlertCategory.BookingConfirm,
+            "COMPLETED",
+            It.Is<string>(t => t.Contains("Trả tủ thành công")),
+            It.Is<string>(b => b.Contains("M-01") && b.Contains("GMT+7")),
+            It.IsAny<string>(),
+            It.IsAny<string>(),
+            bookingId,
+            It.IsAny<string?>(),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task OverdueCheckJobSendsExpiryReminderOncePerCycleAndReAlertsAfterExtension()
+    {
+        Guid bookingId;
+        using (var scope = _services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+            var booking = new Booking
+            {
+                Id = Guid.NewGuid(),
+                BookingCode = "BK-EXP-1",
+                UserId = _userA,
+                StationId = _stationId,
+                LockerId = _lockerId,
+                Size = LockerSize.M,
+                Status = BookingStatus.STORED,
+                StartAt = DateTime.UtcNow.AddHours(-2),
+                CheckedInAt = DateTime.UtcNow.AddHours(-2),
+                EndAt = DateTime.UtcNow.AddMinutes(12),
+                CreatedAt = DateTime.UtcNow.AddHours(-2)
+            };
+            db.Bookings.Add(booking);
+            await db.SaveChangesAsync();
+            bookingId = booking.Id;
+        }
+
+        _alert.Setup(a => a.NotifyUserAsync(
+                It.IsAny<Guid>(), It.IsAny<UserAlertCategory>(), "EXPIRY_WARNING",
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<Guid?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Callback<Guid, UserAlertCategory, string, string, string, string, string, Guid?, string?, CancellationToken>(
+                (uid, _, type, title, body, _, _, bid, _, _) =>
+                {
+                    using var s = _services.CreateScope();
+                    var d = s.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+                    d.Notifications.Add(new Notification
+                    {
+                        Id = Guid.NewGuid(),
+                        UserId = uid,
+                        BookingId = bid,
+                        Channel = "PUSH",
+                        Status = "SENT",
+                        NotificationType = type,
+                        Title = title,
+                        Body = body,
+                        CreatedAt = DateTime.UtcNow
+                    });
+                    d.SaveChanges();
+                })
+            .Returns(Task.CompletedTask);
+
+        var job = new OverdueCheckJob(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OverdueCheckJob>.Instance);
+
+        // Chạy 2 lần liên tiếp trong cùng chu kỳ -> chỉ nhắc 1 lần
+        await job.RunOnceAsync();
+        await job.RunOnceAsync();
+
+        _alert.Verify(a => a.NotifyUserAsync(
+            _userA, UserAlertCategory.ExpiryWarning, "EXPIRY_WARNING",
+            It.Is<string>(t => t.Contains("M-01")),
+            It.Is<string>(b => b.Contains("gia hạn") && b.Contains("GMT+7")),
+            It.IsAny<string>(), It.IsAny<string>(), bookingId, It.IsAny<string?>(), It.IsAny<CancellationToken>()),
+            Times.Once);
+
+        // Khách gia hạn thêm -> tạo BookingExtension mới và dời EndAt -> đến gần hạn mới phải nhắc lại lần 2
+        using (var scope = _services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+            var booking = await db.Bookings.SingleAsync(b => b.Id == bookingId);
+            var oldEnd = booking.EndAt;
+            booking.EndAt = DateTime.UtcNow.AddMinutes(11);
+            booking.ExtensionCount = 1;
+            db.BookingExtensions.Add(new BookingExtension
+            {
+                Id = Guid.NewGuid(),
+                BookingId = bookingId,
+                OldEndAt = oldEnd,
+                NewEndAt = booking.EndAt,
+                ExtendedAt = DateTime.UtcNow.AddSeconds(1)
+            });
+            await db.SaveChangesAsync();
+        }
+
+        await job.RunOnceAsync();
+
+        _alert.Verify(a => a.NotifyUserAsync(
+            _userA, UserAlertCategory.ExpiryWarning, "EXPIRY_WARNING",
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+            bookingId, It.IsAny<string?>(), It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task UserAlertServiceSkipsGuestInvalidEmailAndStoresVietnamesePushNotification()
+    {
+        var guestId = Guid.NewGuid();
+        using var scope = _services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+        db.Users.Add(new User
+        {
+            Id = guestId,
+            FullName = "Khách tại kiosk",
+            Email = guestId.ToString("N") + "@guest.invalid",
+            Status = UserStatus.ACTIVE
+        });
+        await db.SaveChangesAsync();
+
+        var smtpOptions = Microsoft.Extensions.Options.Options.Create(new SmtpSettings
+        {
+            Host = "smtp.gmail.com",
+            Port = 587,
+            Username = "REPLACE_ME",
+            Password = "your-app-password"
+        });
+        var mockSnapshot = new Mock<Microsoft.Extensions.Options.IOptionsSnapshot<SmtpSettings>>();
+        mockSnapshot.Setup(x => x.Value).Returns(smtpOptions.Value);
+
+        var alertService = new UserAlertService(db, mockSnapshot.Object, NullLogger<UserAlertService>.Instance);
+        await alertService.NotifyUserAsync(
+            guestId,
+            UserAlertCategory.BookingConfirm,
+            "BOOKING_HOLD_15M",
+            "Giữ chỗ tủ 15 phút",
+            "Hệ thống giữ chỗ 15 phút.",
+            "15-Minute Locker Hold",
+            "Held for 15 minutes.",
+            bookingId: null,
+            deepLink: "/booking-payment");
+
+        var notifs = await db.Notifications.Where(n => n.UserId == guestId).ToListAsync();
+        Assert.Single(notifs);
+        Assert.Equal("PUSH", notifs[0].Channel);
+        Assert.Equal("BOOKING_HOLD_15M", notifs[0].NotificationType);
+    }
+
+    public void Dispose() => _services.Dispose();
+}
