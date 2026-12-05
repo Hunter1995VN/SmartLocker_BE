@@ -324,4 +324,117 @@ public class AdminNotificationsTests : IDisposable
         };
         Assert.Equal("ADMIN_DEVICE_OFFLINE", AdminNotificationSyncService.ResolveDisplayType(n));
     }
+
+    [Fact]
+    public async Task PendingCancellationRefund_AppearsInAdminFeedAndApprovingNotifiesTraveler()
+    {
+        var (admin, _, traveler) = SeedOperationalEvents();
+        var station = new Station { Id = Guid.NewGuid(), Name = "Dragon Bridge Station", Address = "Da Nang", Status = StationStatus.ACTIVE };
+        var locker = new Locker { Id = Guid.NewGuid(), StationId = station.Id, LockerCode = "C-01", Size = LockerSize.M };
+        var booking = new Booking
+        {
+            Id = Guid.NewGuid(),
+            BookingCode = "BK-REF-001",
+            UserId = traveler.Id,
+            StationId = station.Id,
+            LockerId = locker.Id,
+            Size = LockerSize.M,
+            Status = BookingStatus.CANCELLED,
+            BaseAmount = 45000m,
+            CancellationReason = "Change of plans",
+            CancelPolicyRate = 1.00m
+        };
+        var refundPayment = new Payment
+        {
+            Id = Guid.NewGuid(),
+            BookingId = booking.Id,
+            Kind = PaymentKind.REFUND,
+            Status = PaymentStatus.PENDING,
+            Amount = 45000m,
+            OrderCode = "REF-ABC123456789",
+            Gateway = "PAYOS",
+            CreatedAt = DateTime.UtcNow
+        };
+        db.AddRange(station, locker, booking, refundPayment);
+        await db.SaveChangesAsync();
+
+        var feed = FeedOf(await ControllerFor(admin).GetNotifications());
+        var item = Assert.Single(feed.Items, i => i.NotificationType == "ADMIN_REFUND_REQUEST");
+        Assert.Contains("BK-REF-001", item.Title);
+        Assert.Equal($"/admin?menu=refund-requests&ref={refundPayment.Id}", item.DeepLink);
+
+        var alertMock = new Mock<IUserAlertService>();
+        var opsNotifMock = new Mock<ILockerNotificationService>();
+        var refundSvc = new AdminRefundService(db, NullLogger<AdminRefundService>.Instance, alertMock.Object, opsNotifMock.Object);
+
+        var res = await refundSvc.ApproveRefundAsync(refundPayment.Id, admin.Id, new Application.DTOs.Admin.ProcessRefundRequest { Note = "Approved" });
+        Assert.True(res.Success);
+        Assert.Equal(PaymentStatus.PAID, refundPayment.Status);
+
+        alertMock.Verify(a => a.NotifyUserAsync(
+            traveler.Id,
+            UserAlertCategory.RefundUpdate,
+            "REFUND_APPROVED",
+            It.Is<string>(t => t.Contains("BK-REF-001")),
+            It.IsAny<string>(),
+            It.Is<string>(t => t.Contains("BK-REF-001")),
+            It.Is<string>(b => b.Contains("45,000") && b.Contains("REF-ABC123456789")),
+            booking.Id,
+            $"/booking-detail?bookingId={booking.Id}",
+            It.IsAny<CancellationToken>()), Times.Once);
+
+        opsNotifMock.Verify(n => n.NotifyOpsNotificationsChangedAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task RejectingCancellationRefund_NotifiesTravelerWithOperatorNote()
+    {
+        var (admin, _, traveler) = SeedOperationalEvents();
+        var station = new Station { Id = Guid.NewGuid(), Name = "Airport T1", Address = "Da Nang", Status = StationStatus.ACTIVE };
+        var booking = new Booking
+        {
+            Id = Guid.NewGuid(),
+            BookingCode = "BK-REF-002",
+            UserId = traveler.Id,
+            StationId = station.Id,
+            Size = LockerSize.S,
+            Status = BookingStatus.CANCELLED,
+            BaseAmount = 20000m
+        };
+        var refundPayment = new Payment
+        {
+            Id = Guid.NewGuid(),
+            BookingId = booking.Id,
+            Kind = PaymentKind.REFUND,
+            Status = PaymentStatus.PENDING,
+            Amount = 10000m,
+            OrderCode = "REF-REJECT0001",
+            Gateway = "PAYOS",
+            CreatedAt = DateTime.UtcNow
+        };
+        db.AddRange(station, booking, refundPayment);
+        await db.SaveChangesAsync();
+
+        var alertMock = new Mock<IUserAlertService>();
+        var opsNotifMock = new Mock<ILockerNotificationService>();
+        var refundSvc = new AdminRefundService(db, NullLogger<AdminRefundService>.Instance, alertMock.Object, opsNotifMock.Object);
+
+        var res = await refundSvc.RejectRefundAsync(refundPayment.Id, admin.Id, new Application.DTOs.Admin.ProcessRefundRequest { Note = "Exceeded daily limit" });
+        Assert.True(res.Success);
+        Assert.Equal(PaymentStatus.FAILED, refundPayment.Status);
+
+        alertMock.Verify(a => a.NotifyUserAsync(
+            traveler.Id,
+            UserAlertCategory.RefundUpdate,
+            "REFUND_REJECTED",
+            It.Is<string>(t => t.Contains("BK-REF-002")),
+            It.Is<string>(b => b.Contains("Exceeded daily limit")),
+            It.Is<string>(t => t.Contains("BK-REF-002")),
+            It.Is<string>(b => b.Contains("Exceeded daily limit") && b.Contains("REF-REJECT0001")),
+            booking.Id,
+            $"/booking-detail?bookingId={booking.Id}",
+            It.IsAny<CancellationToken>()), Times.Once);
+
+        opsNotifMock.Verify(n => n.NotifyOpsNotificationsChangedAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
 }
