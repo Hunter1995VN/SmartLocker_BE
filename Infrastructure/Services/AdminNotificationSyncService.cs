@@ -245,7 +245,65 @@ public static class AdminNotificationSyncService
                 b.Id);
         }
 
-        // 9. Thông báo sẵn sàng nếu chưa có thông báo nào
+        // 9. Phiếu bảo trì thiết bị / ngăn tủ (ưu tiên ticket gán cho Staff đang đăng nhập)
+        var maintenanceQuery = db.MaintenanceTickets.AsNoTracking()
+            .Include(t => t.Station)
+            .Include(t => t.Locker)
+            .Include(t => t.IoTDevice)
+            .Where(t => t.Status == MaintenanceStatus.OPEN
+                || t.Status == MaintenanceStatus.ASSIGNED
+                || t.Status == MaintenanceStatus.IN_PROGRESS);
+
+        if (!isAdmin)
+        {
+            maintenanceQuery = maintenanceQuery.Where(t => t.AssignedStaffId == userId || t.AssignedStaffId == null);
+        }
+
+        var maintenanceTickets = await maintenanceQuery
+            .OrderByDescending(t => t.AssignedStaffId == userId)
+            .ThenByDescending(t => t.CreatedAt)
+            .Take(6)
+            .ToListAsync();
+
+        foreach (var ticket in maintenanceTickets)
+        {
+            var stationLabel = FormatStationLabel(ticket.Station?.Name);
+            var targetLabel = ticket.Locker != null
+                ? $"Ngăn {ticket.Locker.LockerCode}"
+                : ticket.IoTDevice != null
+                    ? $"Thiết bị {ticket.IoTDevice.DeviceCode}"
+                    : "Trạm";
+            var isAssignedToMe = !isAdmin && ticket.AssignedStaffId == userId;
+            var title = isAssignedToMe
+                ? $"Phiếu bảo trì được giao: {ticket.TicketCode} ({ticket.Priority})"
+                : $"Phiếu bảo trì {ticket.TicketCode} ({ticket.Priority})";
+            var targetMenu = ticket.IoTDeviceId != null ? "devices" : "lockers";
+            TryAdd(
+                $"/admin?menu={targetMenu}&ref=mt-{ticket.Id}&st={ticket.Status}",
+                "GENERIC",
+                title,
+                $"{stationLabel} · {targetLabel}: {ticket.IssueDescription}",
+                ticket.CreatedAt);
+        }
+
+        // 10. Khách hàng có dư nợ quá hạn cần theo dõi thu hồi
+        var debtors = await db.Users.AsNoTracking()
+            .Where(u => u.Role == UserRole.TRAVELER && u.OverdueDebt > 0 && u.DeletedAt == null)
+            .OrderByDescending(u => u.UpdatedAt)
+            .Take(5)
+            .ToListAsync();
+
+        foreach (var debtor in debtors)
+        {
+            TryAdd(
+                $"/admin?menu=debt&ref={debtor.Id}&amt={(long)debtor.OverdueDebt}",
+                "OVERDUE_72H_WARNING",
+                $"Khách hàng có dư nợ quá hạn: {debtor.FullName}",
+                $"Số dư nợ: {debtor.OverdueDebt:N0}đ · Email: {debtor.Email}. Cần theo dõi thu hồi trước khi mở khóa lại.",
+                debtor.UpdatedAt == default ? now : debtor.UpdatedAt);
+        }
+
+        // 11. Thông báo sẵn sàng nếu chưa có thông báo nào
         var hasAny = added || await db.Notifications.AsNoTracking().AnyAsync(n => n.UserId == userId && n.Channel == "PUSH");
         if (!hasAny)
         {
@@ -266,6 +324,8 @@ public static class AdminNotificationSyncService
         if (string.IsNullOrWhiteSpace(link) || !link.StartsWith("/admin", StringComparison.OrdinalIgnoreCase))
             return null;
 
+        if (link.Contains("ref=mt-", StringComparison.OrdinalIgnoreCase))
+            return "ADMIN_MAINTENANCE";
         if (link.Contains("menu=incidents", StringComparison.OrdinalIgnoreCase))
             return link.Contains("ref=lost-", StringComparison.OrdinalIgnoreCase) ? "ADMIN_LOST_ITEM" : "ADMIN_INCIDENT";
         if (link.Contains("menu=devices", StringComparison.OrdinalIgnoreCase))
@@ -278,6 +338,8 @@ public static class AdminNotificationSyncService
             return "ADMIN_MANUAL_REFUND";
         if (link.Contains("menu=reviews", StringComparison.OrdinalIgnoreCase))
             return "ADMIN_REVIEW_REPORT";
+        if (link.Contains("menu=debt", StringComparison.OrdinalIgnoreCase))
+            return "ADMIN_OVERDUE_DEBT";
         if (link.Contains("menu=bookings", StringComparison.OrdinalIgnoreCase))
             return "ADMIN_OVERDUE_BOOKING";
 
@@ -295,6 +357,8 @@ public static class AdminNotificationSyncService
             "ADMIN_ABANDONED" => (n.Title.Replace("Chờ Admin duyệt 4 mắt: ", "Pending 4-eyes approval: ").Replace("Hồ sơ hành lý quá hạn 72h: ", "72h abandoned luggage: "), n.Body),
             "ADMIN_MANUAL_REFUND" => (n.Title.Replace("Chờ Admin duyệt hoàn tiền: ", "Pending refund approval: ").Replace("Phiếu hoàn tiền chờ duyệt: ", "Pending refund request: "), n.Body),
             "ADMIN_REVIEW_REPORT" => ("Station review report pending moderation", n.Body),
+            "ADMIN_MAINTENANCE" => (n.Title.Replace("Phiếu bảo trì được giao: ", "Assigned maintenance ticket: ").Replace("Phiếu bảo trì ", "Maintenance ticket "), n.Body),
+            "ADMIN_OVERDUE_DEBT" => (n.Title.Replace("Khách hàng có dư nợ quá hạn: ", "Customer overdue debt: "), n.Body),
             "ADMIN_OVERDUE_BOOKING" => (n.Title.Replace("Đơn ", "Booking ").Replace(" đang quá hạn", " is overdue"), n.Body),
             "ADMIN_SYSTEM" => (
                 "Operations Notification Center is active",

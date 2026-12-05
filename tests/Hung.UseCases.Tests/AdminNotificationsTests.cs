@@ -226,4 +226,50 @@ public class AdminNotificationsTests : IDisposable
         Assert.Equal("ADMIN_SYSTEM", item.NotificationType);
         Assert.Equal("Operations Notification Center is active", item.Title);
     }
+
+    [Fact]
+    public async Task StaffReceivesAssignedMaintenanceAndOverdueDebtAlerts_WhileFilteringOtherStaffTickets()
+    {
+        var (_, staff, traveler) = SeedOperationalEvents();
+        var otherStaff = new User { Id = Guid.NewGuid(), FullName = "Staff Other", Email = "other@sl.vn", Phone = "0900000010", Role = UserRole.STAFF, Status = UserStatus.ACTIVE };
+        traveler.OverdueDebt = 85000m;
+        traveler.UpdatedAt = DateTime.UtcNow;
+
+        var stationId = await db.Stations.Select(s => s.Id).FirstAsync();
+        var myTicket = new MaintenanceTicket
+        {
+            Id = Guid.NewGuid(),
+            TicketCode = "MT-101",
+            StationId = stationId,
+            ReportedByUserId = staff.Id,
+            AssignedStaffId = staff.Id,
+            IssueDescription = "Thay khóa điện tử ngăn S-05",
+            Status = MaintenanceStatus.ASSIGNED,
+            Priority = "HIGH",
+            CreatedAt = DateTime.UtcNow,
+        };
+        var othersTicket = new MaintenanceTicket
+        {
+            Id = Guid.NewGuid(),
+            TicketCode = "MT-102",
+            StationId = stationId,
+            ReportedByUserId = staff.Id,
+            AssignedStaffId = otherStaff.Id,
+            IssueDescription = "Ticket của nhân viên khác",
+            Status = MaintenanceStatus.ASSIGNED,
+            Priority = "LOW",
+            CreatedAt = DateTime.UtcNow,
+        };
+
+        db.AddRange(otherStaff, myTicket, othersTicket);
+        db.SaveChanges();
+
+        var feed = FeedOf(await ControllerFor(staff).GetNotifications());
+        var maintenanceItems = feed.Items.Where(i => i.NotificationType == "ADMIN_MAINTENANCE").ToList();
+        Assert.Single(maintenanceItems);
+        Assert.Contains("MT-101", maintenanceItems[0].Title);
+        Assert.Contains("được giao", maintenanceItems[0].Title);
+
+        Assert.Contains(feed.Items, i => i.NotificationType == "ADMIN_OVERDUE_DEBT" && i.Title.Contains("Traveler One"));
+    }
 }
