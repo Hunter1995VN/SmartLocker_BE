@@ -46,6 +46,7 @@ public static class DependencyInjection
         services.AddSingleton<IPasswordHasher, BcryptPasswordHasher>();
         services.AddScoped<IOtpSender, EmailOtpSender>();
         services.AddScoped<Application.Interfaces.IPickupDelegationNotifier, EmailPickupDelegationNotifier>();
+        services.AddScoped<Application.Interfaces.ILostItemEmailNotifier, EmailLostItemNotifier>();
         services.AddSingleton<IJwtTokenService, JwtTokenService>();
         services.AddHttpClient<IGoogleAuthService, GoogleAuthService>();
         services.AddScoped<IUserAlertService, UserAlertService>();
