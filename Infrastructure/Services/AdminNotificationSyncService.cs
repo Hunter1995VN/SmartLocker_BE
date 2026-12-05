@@ -386,7 +386,14 @@ public static class AdminNotificationSyncService
             "ADMIN_DEVICE_OFFLINE" => (n.Title.Replace("Thiết bị IoT ", "IoT Device ").Replace(" mất kết nối", " offline"), n.Body),
             "ADMIN_LOCKER_ALERT" => (n.Title.Replace("Ngăn tủ ", "Locker "), n.Body),
             "ADMIN_ABANDONED" => (n.Title.Replace("Chờ Admin duyệt 4 mắt: ", "Pending 4-eyes approval: ").Replace("Hồ sơ hành lý quá hạn 72h: ", "72h abandoned luggage: "), n.Body),
-            "ADMIN_REFUND_REQUEST" => (n.Title.Replace("Yêu cầu hoàn tiền đơn hủy: ", "Pending cancellation refund: "), n.Body),
+            "ADMIN_REFUND_REQUEST" => (
+                n.Title.Replace("Yêu cầu hoàn tiền đơn hủy: ", "Pending cancellation refund: "),
+                n.Body
+                    .Replace("Mã hoàn ", "Refund code ")
+                    .Replace(" · Khách ", " · Customer ")
+                    .Replace(" · Số tiền ", " · Amount ")
+                    .Replace(" đang chờ Admin duyệt.", " is pending Admin approval.")
+            ),
             "ADMIN_MANUAL_REFUND" => (n.Title.Replace("Chờ Admin duyệt hoàn tiền: ", "Pending refund approval: ").Replace("Phiếu hoàn tiền chờ duyệt: ", "Pending refund request: "), n.Body),
             "ADMIN_REVIEW_REPORT" => ("Station review report pending moderation", n.Body),
             "ADMIN_MAINTENANCE" => (n.Title.Replace("Phiếu bảo trì được giao: ", "Assigned maintenance ticket: ").Replace("Phiếu bảo trì ", "Maintenance ticket "), n.Body),
