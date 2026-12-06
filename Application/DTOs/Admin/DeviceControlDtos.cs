@@ -13,7 +13,9 @@ public class DiagnosticsResultDto
 {
     public int SchemaVersion { get; set; } = 1;
     public string DeviceCode { get; set; } = string.Empty;
-    public string Status { get; set; } = "HEALTHY";
+    public string? RequestId { get; set; }
+    public bool Simulated { get; set; }
+    public string Status { get; set; } = "UNKNOWN";
     public int DurationMs { get; set; }
     public Dictionary<string, string> Relays { get; set; } = new();
     public Dictionary<string, string> Doors { get; set; } = new();

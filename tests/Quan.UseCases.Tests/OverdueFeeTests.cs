@@ -49,7 +49,7 @@ public class OverdueFeeTests
     }
 
     [Fact]
-    public async Task PayOverdueFeeAsync_CreatesOverduePaymentAndCheckoutLink_ForOverdueStoredBooking()
+    public async Task PayOverdueFeeAsync_CanRetryAfterGatewayFailureWithoutLeavingPendingPayment()
     {
         using var db = TestFixture.CreateDb();
         var user = await TestFixture.SeedUserAsync(db);
@@ -75,6 +75,14 @@ public class OverdueFeeTests
         };
         db.Bookings.Add(booking);
         await db.SaveChangesAsync();
+
+        var failingGateway = TestFixture.CreateMockGateway();
+        failingGateway.Setup(g => g.CreatePaymentLinkAsync(It.IsAny<long>(), It.IsAny<int>(), It.IsAny<string>(),
+            It.IsAny<string>(), It.IsAny<string>())).ThrowsAsync(new InvalidOperationException("Gateway unavailable."));
+        var failed = await TestFixture.CreateBookingService(db, gatewayMock: failingGateway)
+            .PayOverdueFeeAsync(user.Id, booking.Id);
+        Assert.False(failed.Success);
+        Assert.Empty(db.Payments);
 
         var gateway = TestFixture.CreateMockGateway();
         var service = TestFixture.CreateBookingService(db, gatewayMock: gateway);

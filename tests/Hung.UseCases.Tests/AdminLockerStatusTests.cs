@@ -3,6 +3,7 @@ using Application.Interfaces;
 using Domain.Entities;
 using Domain.Enums;
 using Infrastructure.Data;
+using Infrastructure.Mqtt;
 using Infrastructure.Services;
 using Microsoft.EntityFrameworkCore;
 using Moq;
@@ -20,7 +21,7 @@ public class AdminLockerStatusTests : IDisposable
 
     public AdminLockerStatusTests()
     {
-        service = new AdminStationLockerService(db, auditLog.Object);
+        service = new AdminStationLockerService(db, auditLog.Object, new PendingSelfTests());
     }
 
     public void Dispose() => db.Dispose();

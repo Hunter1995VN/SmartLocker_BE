@@ -6,6 +6,7 @@ using Application.DTOs.Common;
 using Application.Interfaces;
 using Domain.Entities;
 using Domain.Enums;
+using Infrastructure.Mqtt;
 using Microsoft.EntityFrameworkCore;
 
 public class AdminStationLockerService : IAdminStationLockerService
@@ -14,15 +15,18 @@ public class AdminStationLockerService : IAdminStationLockerService
     private readonly IAuditLogService _auditLog;
     private readonly ILockerNotificationService? _notifications;
     private readonly IMqttPublishService? _mqtt;
+    private readonly PendingSelfTests _pendingSelfTests;
 
     public AdminStationLockerService(
         ISmartLockerDbContext db,
         IAuditLogService auditLog,
+        PendingSelfTests pendingSelfTests,
         ILockerNotificationService? notifications = null,
         IMqttPublishService? mqtt = null)
     {
         _db = db;
         _auditLog = auditLog;
+        _pendingSelfTests = pendingSelfTests;
         _notifications = notifications;
         _mqtt = mqtt;
     }
@@ -539,31 +543,20 @@ public class AdminStationLockerService : IAdminStationLockerService
 
     public async Task<ApiResponse<DeviceControlResultDto>> RebootDeviceAsync(Guid stationId, Guid adminUserId)
     {
-        var station = await _db.Stations.FirstOrDefaultAsync(s => s.Id == stationId);
+        var station = await _db.Stations.AsNoTracking().FirstOrDefaultAsync(s => s.Id == stationId);
         if (station == null)
             return ApiResponse<DeviceControlResultDto>.ErrorResponse("Không tìm thấy thông tin trạm.");
 
-        var device = await _db.IoTDevices.FirstOrDefaultAsync(d => d.StationId == stationId);
+        var device = await _db.IoTDevices.AsNoTracking().FirstOrDefaultAsync(d => d.StationId == stationId);
         if (device == null)
             return ApiResponse<DeviceControlResultDto>.ErrorResponse($"Trạm '{station.Name}' chưa được cấu hình mạch phần cứng IoT (Chưa gắn vi điều khiển ESP32).");
 
         var deviceCode = device.DeviceCode;
 
-        if (_mqtt != null)
-        {
-            var published = await _mqtt.PublishRebootCommandAsync(deviceCode);
-            if (!published)
-            {
-                return ApiResponse<DeviceControlResultDto>.ErrorResponse("Không thể phát lệnh Reboot qua MQTT (broker mất kết nối).");
-            }
-        }
+        if (_mqtt == null || !await _mqtt.PublishRebootCommandAsync(deviceCode))
+            return ApiResponse<DeviceControlResultDto>.ErrorResponse("Không thể phát lệnh Reboot qua MQTT (broker mất kết nối).");
 
-        if (device != null)
-        {
-            device.ConnectivityStatus = "REBOOTING";
-            device.UpdatedAt = DateTime.UtcNow;
-            await _db.SaveChangesAsync();
-        }
+        // Rebooting is a transient UI event. Connectivity is updated from device telemetry.
 
         if (_notifications != null)
         {
@@ -588,77 +581,63 @@ public class AdminStationLockerService : IAdminStationLockerService
         });
     }
 
-    public async Task<ApiResponse<DeviceControlResultDto>> TriggerSelfTestAsync(Guid stationId, Guid adminUserId)
+    public async Task<ApiResponse<DeviceControlResultDto>> TriggerSelfTestAsync(Guid stationId, Guid adminUserId, CancellationToken ct = default)
     {
-        var station = await _db.Stations.FirstOrDefaultAsync(s => s.Id == stationId);
+        var station = await _db.Stations.AsNoTracking().FirstOrDefaultAsync(s => s.Id == stationId, ct);
         if (station == null)
             return ApiResponse<DeviceControlResultDto>.ErrorResponse("Không tìm thấy thông tin trạm.");
 
-        var device = await _db.IoTDevices.FirstOrDefaultAsync(d => d.StationId == stationId);
+        var device = await _db.IoTDevices.AsNoTracking().FirstOrDefaultAsync(d => d.StationId == stationId, ct);
         if (device == null)
             return ApiResponse<DeviceControlResultDto>.ErrorResponse($"Trạm '{station.Name}' chưa được cấu hình mạch phần cứng IoT (Chưa gắn vi điều khiển ESP32).");
 
+        if (!IsDeviceOnline(device, DateTime.UtcNow))
+            return ApiResponse<DeviceControlResultDto>.ErrorResponse("Thiết bị đang offline. Hãy kết nối thiết bị trước khi chạy Self-Test.");
+
         var deviceCode = device.DeviceCode;
+        var requestId = Guid.NewGuid().ToString("N");
+        var response = _pendingSelfTests.TryStart(deviceCode, requestId);
+        if (response == null)
+            return ApiResponse<DeviceControlResultDto>.ErrorResponse("Thiết bị đang chạy Self-Test. Vui lòng đợi kết quả.");
 
-        if (_mqtt != null)
+        try
         {
-            var published = await _mqtt.PublishSelfTestCommandAsync(deviceCode);
-            if (!published)
+            ct.ThrowIfCancellationRequested();
+            var sentAt = DateTime.UtcNow;
+            if (_mqtt == null || !await _mqtt.PublishSelfTestCommandAsync(deviceCode, requestId))
+                return ApiResponse<DeviceControlResultDto>.ErrorResponse("Không thể phát lệnh Self-Test qua MQTT.");
+
+            await _auditLog.LogAsync(
+                adminUserId,
+                null,
+                "STAFF",
+                "DEVICE_SELF_TEST",
+                "Station",
+                stationId.ToString(),
+                $"Kích hoạt Self-Test cho thiết bị '{deviceCode}' tại trạm '{station.Name}'.");
+
+            var diagnostics = await response.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            return ApiResponse<DeviceControlResultDto>.SuccessResponse(new DeviceControlResultDto
             {
-                return ApiResponse<DeviceControlResultDto>.ErrorResponse("Không thể phát lệnh Self-Test qua MQTT (broker mất kết nối).");
-            }
+                DeviceCode = deviceCode,
+                Command = "SELF_TEST",
+                Message = $"Đã nhận kết quả Self-Test từ thiết bị {deviceCode}.",
+                SentAt = sentAt,
+                Diagnostics = diagnostics
+            });
         }
-
-        await _auditLog.LogAsync(
-            adminUserId,
-            null,
-            "STAFF",
-            "DEVICE_SELF_TEST",
-            "Station",
-            stationId.ToString(),
-            $"Kích hoạt chu trình chẩn đoán tự động Self-Test phần cứng cho thiết bị '{deviceCode}' tại trạm '{station.Name}'.");
-
-        var lockers = await _db.Lockers
-            .Where(l => l.StationId == stationId)
-            .ToListAsync();
-
-        var sDoor = lockers.FirstOrDefault(l => l.Size == LockerSize.S)?.DoorState ?? "CLOSED";
-        var mDoor = lockers.FirstOrDefault(l => l.Size == LockerSize.M)?.DoorState ?? "CLOSED";
-        var lDoor = lockers.FirstOrDefault(l => l.Size == LockerSize.L)?.DoorState ?? "CLOSED";
-
-        var diag = new DiagnosticsResultDto
+        catch (TimeoutException)
         {
-            SchemaVersion = 1,
-            DeviceCode = deviceCode,
-            Status = "HEALTHY",
-            DurationMs = 780,
-            Relays = new Dictionary<string, string>
-            {
-                ["S"] = "OK (200ms)",
-                ["M"] = "OK (200ms)",
-                ["L"] = "OK (200ms)"
-            },
-            Doors = new Dictionary<string, string>
-            {
-                ["S"] = sDoor,
-                ["M"] = mDoor,
-                ["L"] = lDoor
-            },
-            WifiRssi = (short)(device.WifiRssi ?? -54),
-            FreeHeapBytes = 184320,
-            UptimeSeconds = device.UptimeSeconds ?? 1420,
-            Timestamp = DateTime.UtcNow.ToString("O")
-        };
-
-        return ApiResponse<DeviceControlResultDto>.SuccessResponse(new DeviceControlResultDto
+            return ApiResponse<DeviceControlResultDto>.ErrorResponse("Thiết bị chưa phản hồi Self-Test trong 10 giây.");
+        }
+        finally
         {
-            DeviceCode = deviceCode,
-            Command = "SELF_TEST",
-            Message = $"Đã phát lệnh chạy chu trình chẩn đoán Self-Test tới ESP32 ({deviceCode}).",
-            SentAt = DateTime.UtcNow,
-            Diagnostics = diag
-        });
+            _pendingSelfTests.Remove(deviceCode);
+        }
     }
+
+    private static bool IsDeviceOnline(IoTDevice device, DateTime now) =>
+        device.ConnectivityStatus == "ONLINE" && device.LastSeenAt >= now.AddMinutes(-2);
 
     public async Task<ApiResponse<List<IoTDeviceDto>>> GetIoTDevicesAsync()
     {
@@ -674,7 +653,7 @@ public class AdminStationLockerService : IAdminStationLockerService
             {
                 // Trạm ĐÃ CẤU HÌNH vi điều khiển phần cứng
                 // Kiểm tra trạng thái thực tế: nếu LastSeenAt quá 2 phút trước thì tính là OFFLINE
-                var isLive = dev.ConnectivityStatus == "ONLINE" && dev.LastSeenAt.HasValue && dev.LastSeenAt.Value >= now.AddMinutes(-2);
+                var isLive = IsDeviceOnline(dev, now);
                 var actualStatus = isLive ? "ONLINE" : "OFFLINE";
 
                 result.Add(new IoTDeviceDto
@@ -730,66 +709,159 @@ public class AdminStationLockerService : IAdminStationLockerService
 
     private static readonly ConcurrentDictionary<Guid, StationSecurityThresholdsDto> _stationSecuritySettings = new();
 
+    public async Task<ApiResponse<IReadOnlyList<SpareLockerOptionDto>>> GetSpareLockerOptionsAsync(Guid lockerId)
+    {
+        var stuckLocker = await SwapSourceLockers().AsNoTracking().FirstOrDefaultAsync(l => l.Id == lockerId);
+        if (stuckLocker == null)
+            return ApiResponse<IReadOnlyList<SpareLockerOptionDto>>.ErrorResponse("Không tìm thấy thông tin ô tủ yêu cầu.");
+
+        var spares = await FindSpareLockersAsync(stuckLocker, DateTime.UtcNow);
+        return ApiResponse<IReadOnlyList<SpareLockerOptionDto>>.SuccessResponse(
+            spares.Select(l => new SpareLockerOptionDto(l.Id, l.LockerCode, l.Size.ToString())).ToList());
+    }
+
     public async Task<ApiResponse<SwapSpareLockerResultDto>> SwapSpareLockerAsync(Guid lockerId, SwapSpareLockerRequest request, Guid adminUserId)
     {
-        var stuckLocker = await _db.Lockers
-            .Include(l => l.Station)
-            .Include(l => l.Bookings)
-            .FirstOrDefaultAsync(l => l.Id == lockerId);
+        var reason = request.Reason?.Trim();
+        if (string.IsNullOrWhiteSpace(reason) || reason.Length < 5 || reason.Length > 500)
+            return ApiResponse<SwapSpareLockerResultDto>.ErrorResponse("Nhập lý do đổi hộc từ 5 đến 500 ký tự.");
 
+        var started = false;
+        var (result, stationId, deviceCode) = await _db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            if (started && _db is DbContext context)
+                context.ChangeTracker.Clear();
+            started = true;
+
+            await using var transaction = _db.Database.IsRelational()
+                ? await _db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
+
+            var swap = await SwapSpareLockerCoreAsync(lockerId, request, reason, adminUserId);
+            if (swap.Result.Success && transaction != null)
+                await transaction.CommitAsync();
+            return swap;
+        });
+
+        if (!result.Success || result.Data is not { } data)
+            return result;
+
+        if (request.OpenNewLocker)
+        {
+            data.UnlockCommandSent = _mqtt != null && deviceCode != null
+                && await _mqtt.PublishUnlockCommandAsync(deviceCode, data.NewLockerId, data.NewLockerCode);
+        }
+
+        await _auditLog.LogAsync(adminUserId, null, "STAFF", "LOCKER_SWAP_SPARE", "Locker", lockerId.ToString(),
+            $"UC-S12: Đổi ô '{data.OldLockerCode}' sang '{data.NewLockerCode}' (cỡ {data.Size}) cho đơn '{data.BookingCode ?? "N/A"}'. Lý do: {reason}");
+
+        if (_notifications != null)
+        {
+            try
+            {
+                await _notifications.NotifyLockerStatusChangedAsync(stationId, lockerId);
+                await _notifications.NotifyLockerStatusChangedAsync(stationId, data.NewLockerId);
+            }
+            catch
+            {
+                // The committed assignment remains valid. The locker grid can reload it from the API.
+            }
+        }
+
+        return result;
+    }
+
+    private IQueryable<Locker> SwapSourceLockers() => _db.Lockers
+        .Include(l => l.Station)
+        .Include(l => l.Bookings.Where(b => b.Status == BookingStatus.PENDING_PAYMENT
+            || b.Status == BookingStatus.CONFIRMED || b.Status == BookingStatus.STORED));
+
+    private async Task<List<Locker>> FindSpareLockersAsync(Locker source, DateTime now)
+    {
+        var eligibleSizes = Enum.GetValues<LockerSize>().Where(size => size >= source.Size).ToArray();
+        var ready = await LockerAvailability.ReadyLockers(_db, source.StationId, now)
+            .Where(l => l.Id != source.Id && eligibleSizes.Contains(l.Size))
+            .OrderBy(l => l.LockerCode)
+            .ToListAsync();
+
+        var booking = source.Bookings.OrderByDescending(b => b.CreatedAt).FirstOrDefault();
+        if (booking != null && booking.EndAt > now && ready.Count > 0)
+        {
+            var start = booking.StartAt > now ? booking.StartAt : now;
+            var reservations = await LockerAvailability.UnassignedReservations(_db, source.StationId, start, booking.EndAt, now)
+                .GroupBy(b => b.Size)
+                .Select(g => new { Size = g.Key, Count = g.Count() })
+                .ToDictionaryAsync(g => g.Size, g => g.Count);
+            ready = ready.GroupBy(l => l.Size)
+                .Where(g => g.Count() > reservations.GetValueOrDefault(g.Key))
+                .SelectMany(g => g).ToList();
+        }
+
+        var sameSize = ready.Where(l => l.Size == source.Size).ToList();
+        return sameSize.Count > 0 ? sameSize : ready.OrderBy(l => l.Size).ToList();
+    }
+
+    private async Task<(ApiResponse<SwapSpareLockerResultDto> Result, Guid StationId, string? DeviceCode)>
+        SwapSpareLockerCoreAsync(Guid lockerId, SwapSpareLockerRequest request, string reason, Guid adminUserId)
+    {
+        static (ApiResponse<SwapSpareLockerResultDto>, Guid, string?) Error(string message) =>
+            (ApiResponse<SwapSpareLockerResultDto>.ErrorResponse(message), Guid.Empty, null);
+
+        var stuckLocker = await SwapSourceLockers().FirstOrDefaultAsync(l => l.Id == lockerId);
         if (stuckLocker == null)
-            return ApiResponse<SwapSpareLockerResultDto>.ErrorResponse("Không tìm thấy thông tin ô tủ yêu cầu.");
+            return Error("Không tìm thấy thông tin ô tủ yêu cầu.");
 
-        // Tìm hộc tủ trống dự phòng cùng kích cỡ tại cùng trạm
-        var spareLocker = await _db.Lockers
-            .FirstOrDefaultAsync(l =>
-                l.StationId == stuckLocker.StationId &&
-                l.Id != stuckLocker.Id &&
-                l.Size == stuckLocker.Size &&
-                l.BusinessStatus == LockerBusinessStatus.AVAILABLE &&
-                l.HealthStatus == LockerHealthStatus.HEALTHY);
-
-        if (spareLocker == null)
-            return ApiResponse<SwapSpareLockerResultDto>.ErrorResponse(
-                $"Trạm '{stuckLocker.Station.Name}' hiện không còn hộc tủ dự phòng trống cùng kích cỡ ({stuckLocker.Size}) để hoán đổi.");
-
-        // Tìm booking đang hoạt động liên kết với ô bị kẹt (nếu có)
-        var activeBooking = stuckLocker.Bookings.FirstOrDefault(b =>
-            b.Status == BookingStatus.CONFIRMED ||
-            b.Status == BookingStatus.STORED ||
-            b.Status == BookingStatus.PENDING_PAYMENT);
+        var booking = stuckLocker.Bookings.OrderByDescending(b => b.CreatedAt).FirstOrDefault();
+        if (booking == null && stuckLocker.BusinessStatus is not LockerBusinessStatus.AVAILABLE)
+            return Error("Hộc này không còn đơn hoạt động để đổi. Vui lòng tải lại trạng thái hộc.");
+        if (booking?.ManualConfirmPhotoUrl is { Length: > 0 })
+            return Error("Đơn đang chờ duyệt ảnh lấy đồ. Hoàn tất xử lý ảnh trước khi đổi hộc.");
 
         var now = DateTime.UtcNow;
+        var spares = await FindSpareLockersAsync(stuckLocker, now);
+        if (spares.Count == 0)
+            return Error($"Trạm '{stuckLocker.Station.Name}' không còn hộc trống cùng cỡ {stuckLocker.Size} hoặc lớn hơn đủ điều kiện để đổi.");
 
-        // 1. Chuyển hộc tủ bị kẹt sang trạng thái MAINTENANCE
+        var spareLocker = request.SpareLockerId is { } requestedId
+            ? spares.Find(l => l.Id == requestedId)
+            : spares[0];
+        if (spareLocker == null)
+            return Error("Danh sách hộc dự phòng đã thay đổi. Vui lòng tải lại và chọn hộc khác.");
+
+        var deviceCode = request.OpenNewLocker
+            ? await _db.IoTDevices.AsNoTracking().Where(d => d.Id == spareLocker.IoTDeviceId)
+                .Select(d => d.DeviceCode).FirstOrDefaultAsync()
+            : null;
+
         stuckLocker.BusinessStatus = LockerBusinessStatus.MAINTENANCE;
         stuckLocker.HealthStatus = LockerHealthStatus.WARNING;
-        stuckLocker.Notes = $"[KẸT CƠ HỌC] {request.Reason}. Đã hoán đổi sang ô {spareLocker.LockerCode} lúc {now:HH:mm dd/MM/yyyy}.";
+        stuckLocker.Notes = $"[KẸT CƠ HỌC] {reason}. Đã hoán đổi sang ô {spareLocker.LockerCode} lúc {now:HH:mm dd/MM/yyyy}.";
         stuckLocker.UpdatedAt = now;
 
-        // 2. Tạo phiếu bảo trì tự động cho ô kẹt
-        var ticket = new MaintenanceTicket
+        _db.MaintenanceTickets.Add(new MaintenanceTicket
         {
             Id = Guid.NewGuid(),
             TicketCode = $"TICK-{now:yyMMdd}-{Guid.NewGuid().ToString()[..4].ToUpperInvariant()}",
             StationId = stuckLocker.StationId,
             LockerId = stuckLocker.Id,
             ReportedByUserId = adminUserId,
-            IssueDescription = $"Ô {stuckLocker.LockerCode} bị kẹt cơ học: {request.Reason}. Hệ thống đã điều phối hoán đổi sang ô dự phòng {spareLocker.LockerCode}.",
+            IssueDescription = $"Ô {stuckLocker.LockerCode} bị kẹt cơ học: {reason}. Đổi sang hộc dự phòng {spareLocker.LockerCode}.",
             Status = MaintenanceStatus.OPEN,
             Priority = "HIGH",
             CreatedAt = now
-        };
-        _db.MaintenanceTickets.Add(ticket);
+        });
 
-        // 3. Nếu có booking đang chạy, chuyển sang ô dự phòng mới
-        if (activeBooking != null)
+        if (booking != null)
         {
-            activeBooking.LockerId = spareLocker.Id;
-            activeBooking.UpdatedAt = now;
+            booking.LockerId = spareLocker.Id;
+            booking.KioskSessionHash = null;
+            booking.KioskSessionExpiresAt = null;
+            if (booking.Status == BookingStatus.STORED)
+                booking.CheckedOutAt = null;
+            else
+                booking.CheckedInAt = null;
+            booking.UpdatedAt = now;
 
-            // Đặt trạng thái cho hộc tủ mới tương ứng với trạng thái booking
-            spareLocker.BusinessStatus = activeBooking.Status == BookingStatus.STORED
+            spareLocker.BusinessStatus = booking.Status == BookingStatus.STORED
                 ? LockerBusinessStatus.OCCUPIED
                 : LockerBusinessStatus.RESERVED;
             spareLocker.UpdatedAt = now;
@@ -797,43 +869,18 @@ public class AdminStationLockerService : IAdminStationLockerService
 
         await _db.SaveChangesAsync();
 
-        // 4. Nếu yêu cầu bật chốt ô mới (openNewLocker) và có kết nối MQTT
-        if (request.OpenNewLocker && _mqtt != null)
-        {
-            var device = await _db.IoTDevices.FirstOrDefaultAsync(d => d.StationId == stuckLocker.StationId);
-            var deviceCode = device?.DeviceCode ?? "SIM-MQTT-001";
-            await _mqtt.PublishUnlockCommandAsync(deviceCode, spareLocker.Id, spareLocker.LockerCode);
-        }
-
-        // 5. Gửi thông báo thời gian thực cập nhật giao diện
-        if (_notifications != null)
-        {
-            await _notifications.NotifyLockerStatusChangedAsync(stuckLocker.StationId, stuckLocker.Id);
-            await _notifications.NotifyLockerStatusChangedAsync(spareLocker.StationId, spareLocker.Id);
-        }
-
-        // 6. Ghi Audit Log an ninh
-        await _auditLog.LogAsync(
-            adminUserId,
-            null,
-            "STAFF",
-            "LOCKER_SWAP_SPARE",
-            "Locker",
-            stuckLocker.Id.ToString(),
-            $"UC-S12: Hoán đổi ô tủ kẹt '{stuckLocker.LockerCode}' sang hộc dự phòng '{spareLocker.LockerCode}' (Size {stuckLocker.Size}) tại trạm '{stuckLocker.Station.Name}' cho đơn đặt '{activeBooking?.BookingCode ?? "N/A"}'. Lý do: {request.Reason}");
-
-        return ApiResponse<SwapSpareLockerResultDto>.SuccessResponse(new SwapSpareLockerResultDto
+        return (ApiResponse<SwapSpareLockerResultDto>.SuccessResponse(new SwapSpareLockerResultDto
         {
             OldLockerId = stuckLocker.Id,
             OldLockerCode = stuckLocker.LockerCode,
             NewLockerId = spareLocker.Id,
             NewLockerCode = spareLocker.LockerCode,
-            Size = stuckLocker.Size.ToString(),
-            BookingId = activeBooking?.Id,
-            BookingCode = activeBooking?.BookingCode,
-            Message = $"Đã hoán đổi thành công từ ô {stuckLocker.LockerCode} sang hộc dự phòng {spareLocker.LockerCode} (Size {stuckLocker.Size}). Hộc cũ đã được chuyển sang chế độ Bảo trì.",
+            Size = spareLocker.Size.ToString(),
+            BookingId = booking?.Id,
+            BookingCode = booking?.BookingCode,
+            Message = $"Đã đổi sang hộc {spareLocker.LockerCode} (cỡ {spareLocker.Size}). Hộc cũ đã chuyển sang bảo trì.",
             SwappedAt = now
-        });
+        }), stuckLocker.StationId, deviceCode);
     }
 
     public async Task<ApiResponse<StationSecurityThresholdsDto>> GetSecurityThresholdsAsync(Guid stationId)

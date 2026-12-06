@@ -1,6 +1,7 @@
 using Application.DTOs.Admin;
 using Application.Interfaces;
 using Domain.Enums;
+using Infrastructure.Mqtt;
 using Infrastructure.Services;
 using Moq;
 using Xunit;
@@ -18,7 +19,7 @@ public class PricingPolicyTests
         var oldPolicyId = policies.Single(p => p.Size == LockerSize.S).Id;
 
         var auditLog = new Mock<IAuditLogService>();
-        var service = new AdminStationLockerService(db, auditLog.Object);
+        var service = new AdminStationLockerService(db, auditLog.Object, new PendingSelfTests());
 
         var result = await service.UpdatePricingPolicyAsync(station.Id, new UpdatePricingPolicyRequest
         {
@@ -67,7 +68,7 @@ public class PricingPolicyTests
         var (station, _, _, _) = await TestFixture.SeedStationAsync(db);
 
         var auditLog = new Mock<IAuditLogService>();
-        var service = new AdminStationLockerService(db, auditLog.Object);
+        var service = new AdminStationLockerService(db, auditLog.Object, new PendingSelfTests());
 
         var result = await service.UpdatePricingPolicyAsync(station.Id, new UpdatePricingPolicyRequest
         {
@@ -104,7 +105,7 @@ public class PricingPolicyTests
         using var db = TestFixture.CreateDb();
         var admin = await TestFixture.SeedUserAsync(db, role: UserRole.ADMIN);
         var auditLog = new Mock<IAuditLogService>();
-        var service = new AdminStationLockerService(db, auditLog.Object);
+        var service = new AdminStationLockerService(db, auditLog.Object, new PendingSelfTests());
 
         var result = await service.UpdatePricingPolicyAsync(Guid.NewGuid(), new UpdatePricingPolicyRequest
         {

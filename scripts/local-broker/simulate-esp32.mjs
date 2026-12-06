@@ -80,11 +80,12 @@ client.on('message', (topic, message) => {
   if (topic === cmdTopic) {
     try {
       const data = JSON.parse(message.toString());
+      const action = data.command ?? data.action;
       console.log(`\n================================================================`);
-      console.log(`🔔 [LỆNH ĐIỀU KHIỂN TỪ BACKEND] => Action: ${data.action}`);
+      console.log(`🔔 [LỆNH ĐIỀU KHIỂN TỪ BACKEND] => Action: ${action}`);
       console.log(`================================================================`);
 
-      if (data.action === 'REBOOT') {
+      if (action === 'REBOOT') {
         console.log(`🔄 [UC-S09] Nhận lệnh REBOOT từ xa!`);
         console.log(`⏳ Đang lưu cấu hình NVRAM và gọi esp_restart()...`);
         setTimeout(() => {
@@ -92,7 +93,7 @@ client.on('message', (topic, message) => {
           console.log(`⚡ [ESP32] Khởi động lại thành công! Uptime reset về 0s.`);
           sendHeartbeat();
         }, 2000);
-      } else if (data.action === 'UNLOCK') {
+      } else if (action === 'UNLOCK') {
         console.log(`🔓 [UC-S02 / UC-S12] Nhận lệnh MỞ KHÓA Ô TỦ: LockerCode='${data.lockerCode}', LockerId='${data.lockerId}'`);
         console.log(`⚡ Kích xung Solenoid Relay (500ms)... Cửa ${data.lockerCode} đã bung mở!`);
         const doorEventTopic = `smartlocker/devices/${DEVICE_CODE}/door`;
@@ -106,7 +107,8 @@ client.on('message', (topic, message) => {
         };
         client.publish(doorEventTopic, JSON.stringify(doorEvent), { qos: 1 });
         console.log(`📢 [Telemetry] Cảm biến hành trình báo cửa ô ${data.lockerCode} [OPEN]`);
-      } else if (data.action === 'SELF_TEST') {
+      } else if (action === 'SELF_TEST') {
+        if (typeof data.requestId !== 'string' || !/^[0-9a-f]{32}$/.test(data.requestId)) return;
         console.log(`🧪 [UC-S07] Bắt đầu chu trình tự chẩn đoán phần cứng (Self-Test):`);
         console.log(`   [1/3] Kích xung Relay Ngăn S (GPIO 26)... [OK - 200ms]`);
         console.log(`   [2/3] Kích xung Relay Ngăn M (GPIO 25)... [OK - 200ms]`);
@@ -117,6 +119,8 @@ client.on('message', (topic, message) => {
           const diagResult = {
             schemaVersion: 1,
             deviceCode: DEVICE_CODE,
+            requestId: data.requestId,
+            simulated: true,
             status: 'HEALTHY',
             durationMs: 760,
             relays: { S: 'OK (200ms)', M: 'OK (200ms)', L: 'OK (200ms)' },

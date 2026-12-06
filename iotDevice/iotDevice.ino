@@ -79,19 +79,22 @@ void turnOffActiveRelay() {
   activeLock = -1;
 }
 
-void startUnlock(int index) {
-  if (index < 0 || index >= LOCK_COUNT) return;
+bool startUnlock(int index) {
+  if (index < 0 || index >= LOCK_COUNT) return false;
 
   if (activeLock >= 0) {
     Serial.printf("BUSY: Lock %s is already activating.\n", LOCK_NAMES[activeLock]);
-    return;
+    return false;
   }
 
-  activeLock = index;
+  // Write timer and pin state before publishing activeLock to Core 1 loop().
   relayStartedAt = millis();
   writeRelay(index, true);
+  __sync_synchronize();
+  activeLock = index;
 
   Serial.printf(">>> LOCK %s: RELAY ON (500ms pulse) <<<\n", LOCK_NAMES[index]);
+  return true;
 }
 
 void printDoorState(int index) {

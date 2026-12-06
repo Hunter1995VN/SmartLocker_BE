@@ -31,11 +31,12 @@ public interface IAdminStationLockerService
     /// <summary>
     /// UC-S07: Kích hoạt chu trình chẩn đoán tự động phần cứng (Self-Test Relay/Sensor).
     /// </summary>
-    Task<ApiResponse<DeviceControlResultDto>> TriggerSelfTestAsync(Guid stationId, Guid adminUserId);
+    Task<ApiResponse<DeviceControlResultDto>> TriggerSelfTestAsync(Guid stationId, Guid adminUserId, CancellationToken ct = default);
 
     /// <summary>
     /// UC-S12: Đổi hộc tủ dự phòng khi hộc tủ được gán bị kẹt cơ học.
     /// </summary>
+    Task<ApiResponse<IReadOnlyList<SpareLockerOptionDto>>> GetSpareLockerOptionsAsync(Guid lockerId);
     Task<ApiResponse<SwapSpareLockerResultDto>> SwapSpareLockerAsync(Guid lockerId, SwapSpareLockerRequest request, Guid adminUserId);
 
     /// <summary>

@@ -75,6 +75,13 @@ public class AdminLockersController : ControllerBase
         return Ok(result);
     }
 
+    [HttpGet("{lockerId:guid}/swap-spare/options")]
+    public async Task<IActionResult> GetSpareLockerOptions(Guid lockerId)
+    {
+        var result = await _stationLockerService.GetSpareLockerOptionsAsync(lockerId);
+        return result.Success ? Ok(result) : NotFound(result);
+    }
+
     /// <summary>
     /// UC-S12: POST /api/admin/lockers/{lockerId}/swap-spare — Đổi sang hộc dự phòng khi ô tủ bị kẹt cơ học
     /// </summary>

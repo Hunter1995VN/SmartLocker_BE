@@ -70,7 +70,8 @@ uint32_t stateRevisions[3] = { 0, 0, 0 };
 
 typedef void (*UnlockCallback)(int lockIndex);
 UnlockCallback unlockCb = nullptr;
-volatile bool selfTestRequested = false;
+bool selfTestRequested = false;
+char lastSelfTestRequestId[33] = {};
 volatile bool rebootRequested = false;
 
 // Khai báo hàm nguyên mẫu
@@ -162,6 +163,13 @@ void mqttMessageCallback(char* topic, byte* payload, unsigned int length) {
     Serial.println("\n[MQTT RX] >>> COMMAND: REBOOT ESP32 (UC-S09) <<<");
     rebootRequested = true;
   } else if (strcasecmp(command, "SELF_TEST") == 0) {
+    char requestId[34] = {};
+    extractJsonField(buf, "requestId", requestId, sizeof(requestId));
+    if (strlen(requestId) != 32 || strspn(requestId, "0123456789abcdef") != 32 ||
+        selfTestRequested || strcmp(lastSelfTestRequestId, requestId) == 0) {
+      return;
+    }
+    strcpy(lastSelfTestRequestId, requestId);
     Serial.println("\n[MQTT RX] >>> COMMAND: HARDWARE SELF-TEST (UC-S07) <<<");
     selfTestRequested = true;
   }
@@ -329,24 +337,24 @@ void telemetryTask(void*) {
       lClosed = doorStates[2];
       portEXIT_CRITICAL(&stateMux);
 
-      char diagPayload[448];
+      char diagPayload[512];
       char diagTopic[128];
       snprintf(diagTopic, sizeof(diagTopic), "smartlocker/devices/%s/diagnostics", DEVICE_CODE);
 
       snprintf(diagPayload, sizeof(diagPayload),
-        "{\"schemaVersion\":1,\"deviceCode\":\"%s\",\"status\":\"%s\","
+        "{\"schemaVersion\":1,\"deviceCode\":\"%s\",\"requestId\":\"%s\",\"status\":\"%s\","
         "\"durationMs\":%u,\"relays\":{\"S\":\"%s\",\"M\":\"%s\",\"L\":\"%s\"},"
         "\"doors\":{\"S\":\"%s\",\"M\":\"%s\",\"L\":\"%s\"},"
         "\"wifiRssi\":%d,\"freeHeapBytes\":%u,\"uptimeSeconds\":%lu}",
-        DEVICE_CODE, allRelaysOk ? "HEALTHY" : "DEGRADED", duration,
+        DEVICE_CODE, lastSelfTestRequestId, allRelaysOk ? "HEALTHY" : "DEGRADED", duration,
         relayResult[0], relayResult[1], relayResult[2],
         sClosed ? "CLOSED" : "OPEN",
         mClosed ? "CLOSED" : "OPEN",
         lClosed ? "CLOSED" : "OPEN",
         WiFi.RSSI(), esp_get_free_heap_size(), (unsigned long)(now / 1000));
 
-      mqtt.publish(diagTopic, diagPayload, false);
-      Serial.printf("[SELF-TEST] Diagnostics published:\n%s\n", diagPayload);
+      const bool published = mqtt.publish(diagTopic, diagPayload, false);
+      Serial.printf("[SELF-TEST] Diagnostics publish %s:\n%s\n", published ? "OK" : "FAILED", diagPayload);
     }
 
     // 3. Kiểm tra đồng bộ NTP Time
@@ -504,9 +512,11 @@ void startUnlock(int index) {
     return;
   }
 
-  activeLock = index;
+  // Write timer and pin state before publishing activeLock to Core 1 loop().
   relayStartedAt = millis();
   writeRelay(index, true);
+  __sync_synchronize();
+  activeLock = index;
 
   Serial.printf(">>> LOCK %s: RELAY ON (500ms pulse) <<<\n", LOCK_NAMES[index]);
 }
