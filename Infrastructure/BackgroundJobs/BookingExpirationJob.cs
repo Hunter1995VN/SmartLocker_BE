@@ -42,19 +42,23 @@ public class BookingExpirationJob : BackgroundService
                 var paymentGateway = scope.ServiceProvider.GetRequiredService<IPaymentGatewayService>();
                 var paymentService = scope.ServiceProvider.GetRequiredService<IPaymentService>();
                 var promotionService = scope.ServiceProvider.GetService<IPromotionVoucherService>();
+                var alertService = scope.ServiceProvider.GetService<IUserAlertService>();
+                var lockerNotifications = scope.ServiceProvider.GetService<ILockerNotificationService>();
 
                 var now = DateTime.UtcNow;
 
                 var pendingBookings = await context.Bookings
                     .Include(b => b.Payments)
                     .Include(b => b.Locker)
+                    .Include(b => b.Station)
                     .Where(b => b.Status == BookingStatus.PENDING_PAYMENT)
                     .ToListAsync(stoppingToken);
 
                 if (pendingBookings.Any())
                 {
                     bool hasChanges = false;
-                    var expiredBookingIds = new List<Guid>();
+                    var expiredBookings = new List<Booking>();
+                    var expiredUserIds = new HashSet<Guid>();
 
                     foreach (var booking in pendingBookings)
                     {
@@ -88,7 +92,8 @@ public class BookingExpirationJob : BackgroundService
                         if (booking.PaymentExpiresAt < now)
                         {
                             booking.Status = BookingStatus.EXPIRED;
-                            expiredBookingIds.Add(booking.Id);
+                            expiredBookings.Add(booking);
+                            expiredUserIds.Add(booking.UserId);
 
                             var pendingPayments = booking.Payments.Where(p => p.Status == PaymentStatus.PENDING).ToList();
                             foreach (var p in pendingPayments)
@@ -116,15 +121,43 @@ public class BookingExpirationJob : BackgroundService
                     if (hasChanges)
                     {
                         await context.SaveChangesAsync(stoppingToken);
+                        if (lockerNotifications != null && expiredUserIds.Count > 0)
+                        {
+                            foreach (var uid in expiredUserIds)
+                            {
+                                try { await lockerNotifications.NotifyUserNotificationsChangedAsync(uid, stoppingToken); } catch { }
+                            }
+                        }
                     }
 
-                    if (promotionService != null && expiredBookingIds.Count > 0)
+                    if (promotionService != null && expiredBookings.Count > 0)
                     {
-                        foreach (var expId in expiredBookingIds)
+                        foreach (var expBooking in expiredBookings)
                         {
                             await promotionService.ReleaseVoucherForBookingAsync(
-                                expId,
-                                "Đơn đặt tủ hết hạn 10 phút thanh toán");
+                                expBooking.Id,
+                                "Đơn đặt tủ hết hạn 15 phút thanh toán");
+                        }
+                    }
+
+                    if (alertService != null && expiredBookings.Count > 0)
+                    {
+                        foreach (var expBooking in expiredBookings)
+                        {
+                            var stationName = expBooking.Station?.Name ?? "SmartLocker";
+                            var expVn = DateTime.SpecifyKind(expBooking.PaymentExpiresAt ?? now, DateTimeKind.Utc)
+                                .AddHours(7).ToString("HH:mm dd/MM/yyyy");
+                            await alertService.NotifyUserAsync(
+                                expBooking.UserId,
+                                UserAlertCategory.BookingConfirm,
+                                "BOOKING_EXPIRED",
+                                $"Hết thời gian giữ chỗ 15 phút – Đơn {expBooking.BookingCode}",
+                                $"Đơn đặt tủ {expBooking.BookingCode} (Cỡ {expBooking.Size}) tại {stationName} đã tự động hủy lúc {expVn} (GMT+7) do quá thời hạn giữ chỗ 15 phút chưa hoàn tất thanh toán. Ô tủ đã được mở lại cho khách hàng khác.",
+                                $"15-Minute Hold Expired – #{expBooking.BookingCode}",
+                                $"Your unpaid booking #{expBooking.BookingCode} at {stationName} expired at {expVn} (GMT+7) after the 15-minute hold window. The locker has been released.",
+                                bookingId: expBooking.Id,
+                                deepLink: "/find-station",
+                                ct: stoppingToken);
                         }
                     }
                 }

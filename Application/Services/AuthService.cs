@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using Application.Common;
 using Application.DTOs;
 using Application.DTOs.Auth;
+using Application.Interfaces;
 using Domain.Entities;
 using Domain.Enums;
 using Domain.Interfaces;
@@ -22,6 +24,7 @@ public class AuthService
     private readonly IOtpSender _otpSender;
     private readonly IJwtTokenService _jwt;
     private readonly IGoogleAuthService _googleAuthService;
+    private readonly IUserAlertService? _alertService;
 
     /// <summary>
     /// Lưu tạm thông tin đăng ký khi chưa xác thực OTP để KHÔNG ghi tài khoản chưa kích hoạt vào bảng Users.
@@ -46,7 +49,8 @@ public class AuthService
         IOtpGenerator otpGenerator,
         IOtpSender otpSender,
         IJwtTokenService jwt,
-        IGoogleAuthService googleAuthService)
+        IGoogleAuthService googleAuthService,
+        IUserAlertService? alertService = null)
     {
         _users = users;
         _otps = otps;
@@ -55,6 +59,7 @@ public class AuthService
         _otpSender = otpSender;
         _jwt = jwt;
         _googleAuthService = googleAuthService;
+        _alertService = alertService;
     }
 
     #region 1. ĐĂNG KÝ
@@ -66,8 +71,9 @@ public class AuthService
     public async Task<Result<OtpSentResponse>> RegisterInitiateAsync(RegisterRequest req, CancellationToken ct = default)
     {
         // 1. Validate cơ bản
-        if (string.IsNullOrWhiteSpace(req.FullName) || req.FullName.Trim().Length < 2)
-            return Result<OtpSentResponse>.Failure("INVALID_NAME", "Vui lòng nhập họ và tên hợp lệ");
+        var (isValidName, normalizedName, nameError) = FullNameValidator.ValidateAndNormalize(req.FullName);
+        if (!isValidName)
+            return Result<OtpSentResponse>.Failure("INVALID_NAME", nameError!);
 
         if (string.IsNullOrWhiteSpace(req.Email) || !req.Email.Contains("@") || !req.Email.Contains("."))
             return Result<OtpSentResponse>.Failure("INVALID_EMAIL", "Email không đúng định dạng");
@@ -107,7 +113,7 @@ public class AuthService
         // 5. Lưu tạm thông tin đăng ký vào bộ nhớ chờ xác thực OTP
         _pendingRegistrations[email] = new PendingRegistration
         {
-            FullName = req.FullName.Trim(),
+            FullName = normalizedName,
             Email = email,
             Phone = phone,
             PasswordHash = _hasher.Hash(req.Password),
@@ -160,6 +166,7 @@ public class AuthService
             }
 
             // 4. Tìm hoặc tạo user sau khi đã xác thực OTP thành công
+            var isNewUser = false;
             var user = await _users.GetByEmailAsync(identifier, ct);
             if (user == null)
             {
@@ -188,6 +195,7 @@ public class AuthService
                 };
                 await _users.AddAsync(user, ct);
                 otp.UserId = user.Id;
+                isNewUser = true;
                 _pendingRegistrations.TryRemove(identifier, out _);
             }
             else
@@ -210,6 +218,20 @@ public class AuthService
 
             // 6. Lưu tất cả một lần (User + OTP cùng DbContext)
             await _users.SaveChangesAsync(ct);
+
+            if (isNewUser && _alertService != null)
+            {
+                await _alertService.NotifyUserAsync(
+                    user.Id,
+                    UserAlertCategory.Security,
+                    "WELCOME_SYSTEM",
+                    "Chào mừng đến với SmartLocker!",
+                    "Tài khoản của bạn đã được tạo thành công. Bạn có thể tìm trạm gửi đồ và đặt tủ ngay bây giờ.",
+                    "Welcome to SmartLocker!",
+                    "Your SmartLocker account has been successfully created. You can now find nearby locker stations, reserve compartments, and manage your bookings anytime.",
+                    deepLink: "/find-station",
+                    ct: ct);
+            }
 
             // 7. Cấp JWT
             var (token, expiresAt) = _jwt.GenerateAccessToken(user.Id, user.Email, user.Role.ToString());
@@ -356,6 +378,20 @@ public class AuthService
             _otps.Update(otp);
 
             await _users.SaveChangesAsync(ct);
+
+            if (_alertService != null)
+            {
+                await _alertService.NotifyUserAsync(
+                    user.Id,
+                    UserAlertCategory.Security,
+                    "SECURITY_PASSWORD_RESET",
+                    "Mật khẩu vừa được đặt lại qua OTP",
+                    "Mật khẩu tài khoản SmartLocker của bạn vừa được đặt lại thành công. Nếu không phải bạn thực hiện, hãy liên hệ Hotline 1900 1234 ngay.",
+                    "Password reset completed",
+                    "Your SmartLocker password was just reset via OTP verification.",
+                    deepLink: "/profile",
+                    ct: ct);
+            }
 
             var (token, expiresAt) = _jwt.GenerateAccessToken(user.Id, user.Email, user.Role.ToString());
             return Result<AuthResponse>.Success(new AuthResponse
@@ -556,6 +592,20 @@ public class AuthService
                 };
                 await _users.AddAsync(user, ct);
                 await _users.SaveChangesAsync(ct);
+
+                if (_alertService != null)
+                {
+                    await _alertService.NotifyUserAsync(
+                        user.Id,
+                        UserAlertCategory.Security,
+                        "WELCOME_SYSTEM",
+                        "Chào mừng đến với SmartLocker!",
+                        "Tài khoản của bạn đã được tạo thành công qua Google. Bạn có thể tìm trạm gửi đồ và đặt tủ ngay bây giờ.",
+                        "Welcome to SmartLocker!",
+                        "Your SmartLocker account has been successfully created with Google. You can now find nearby locker stations, reserve compartments, and manage your bookings anytime.",
+                        deepLink: "/find-station",
+                        ct: ct);
+                }
             }
             else
             {

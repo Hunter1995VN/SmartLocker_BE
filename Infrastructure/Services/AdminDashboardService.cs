@@ -45,6 +45,7 @@ public class AdminDashboardService : IAdminDashboardService
             .CountAsync(b => activeStatuses.Contains(b.Status));
 
         var cutoff = DateTime.UtcNow.AddMinutes(-2);
+        var totalIoTDevices = await _db.IoTDevices.AsNoTracking().CountAsync();
         var offlineIoT = await _db.IoTDevices.AsNoTracking()
             .CountAsync(d => d.ConnectivityStatus == "OFFLINE" || d.ConnectivityStatus == "DEGRADED" || d.LastSeenAt == null || d.LastSeenAt < cutoff);
 
@@ -66,6 +67,7 @@ public class AdminDashboardService : IAdminDashboardService
             MaintenanceLockers = maintenanceLockers,
             OverallOccupancyRate = Math.Round(occupancyRate, 2),
             TotalActiveBookings = totalActiveBookings,
+            TotalIoTDevices = totalIoTDevices,
             OfflineIoTDevices = offlineIoT,
             OpenSecurityIncidents = openIncidents,
             PendingAbandonedProperties = pendingAbandoned

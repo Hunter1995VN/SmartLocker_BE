@@ -78,6 +78,9 @@ public class KioskService : IKioskService
         });
     }
 
+    private static string NormalizeAccessCode(string? raw) =>
+        string.IsNullOrWhiteSpace(raw) ? string.Empty : new string(raw.Where(c => !char.IsWhiteSpace(c)).ToArray());
+
     private async Task<Booking?> FindAuthorizedBookingAsync(Guid stationId, string? type, string payload, bool sensorReport = false)
     {
         var now = DateTime.UtcNow;
@@ -102,9 +105,10 @@ public class KioskService : IKioskService
             }
             return null;
         }
+        var cleanPin = NormalizeAccessCode(payload);
         if (!string.Equals(type, "ACCESS_CODE", StringComparison.OrdinalIgnoreCase)
-            || payload.Length != 8 || payload.Any(c => c < '0' || c > '9')) return null;
-        var hash = OnlineTicket.HashPin(payload);
+            || cleanPin.Length != 8 || cleanPin.Any(c => c < '0' || c > '9')) return null;
+        var hash = OnlineTicket.HashPin(cleanPin);
         // A PIN shared by owner and delegation namespaces is ambiguous; never pick an arbitrary booking.
         if (await _context.PickupDelegations.AnyAsync(x => x.Booking.StationId == stationId && x.PinHash == hash
             && x.UsedAt == null && x.RevokedAt == null && x.ExpiresAt > now)) return null;
@@ -136,7 +140,22 @@ public class KioskService : IKioskService
         var booking = await FindAuthorizedBookingAsync(request.StationId, request.CredentialType, request.Payload.Trim());
 
         if (booking == null)
+        {
+            var cleanPin = NormalizeAccessCode(request.Payload);
+            if (string.Equals(request.CredentialType, "ACCESS_CODE", StringComparison.OrdinalIgnoreCase)
+                && cleanPin.Length == 8 && cleanPin.All(c => c >= '0' && c <= '9'))
+            {
+                var pinHash = OnlineTicket.HashPin(cleanPin);
+                var isDelegationPin = await _context.PickupDelegations.AnyAsync(x =>
+                    x.Booking.StationId == request.StationId
+                    && x.PinHash == pinHash
+                    && x.UsedAt == null && x.RevokedAt == null && x.ExpiresAt > DateTime.UtcNow);
+                if (isDelegationPin)
+                    return ApiResponse<KioskCheckInResponse>.ErrorResponse(
+                        "Đây là mã ủy quyền lấy đồ hộ. Vui lòng chọn chức năng 'Lấy đồ' (Check-out) tại màn hình chính của Kiosk.");
+            }
             return ApiResponse<KioskCheckInResponse>.ErrorResponse("Không tìm thấy thông tin đơn đặt chỗ tương ứng. Vui lòng kiểm tra lại mã PIN hoặc mã đặt chỗ.");
+        }
 
         if (booking.Status != BookingStatus.CONFIRMED)
             return ApiResponse<KioskCheckInResponse>.ErrorResponse("Chỉ có thể gửi đồ với đơn đã thanh toán và được xác nhận.");
@@ -198,6 +217,19 @@ public class KioskService : IKioskService
         booking.KioskSessionHash = OnlineTicket.HashPin(sessionToken);
         booking.KioskSessionExpiresAt = DateTime.UtcNow.AddMinutes(15);
 
+        if (request.ProhibitedItemsAccepted)
+        {
+            _context.AuditLogs.Add(new AuditLog
+            {
+                UserId = booking.UserId,
+                Action = "KIOSK_PROHIBITED_ITEMS_CONSENT",
+                TargetEntity = "Booking",
+                TargetId = booking.Id.ToString(),
+                Details = $"Traveler confirmed prohibited items commitment (v1.0) at Kiosk check-in (Station {request.StationId}, Locker {assignedLocker.LockerCode}).",
+                CreatedAt = DateTime.UtcNow
+            });
+        }
+
         // Save state
         await _context.SaveChangesAsync();
 
@@ -246,11 +278,12 @@ public class KioskService : IKioskService
             return ApiResponse<KioskCheckOutResponse>.ErrorResponse("Dữ liệu xác thực không hợp lệ.");
 
         PickupDelegation? delegation = null;
+        var cleanPin = NormalizeAccessCode(request.Payload);
         var booking = await FindAuthorizedBookingAsync(request.StationId, request.CredentialType, request.Payload.Trim());
-        if (booking == null && request.CredentialType == "ACCESS_CODE" && request.Payload.Length == 8
-            && request.Payload.All(c => c >= '0' && c <= '9'))
+        if (booking == null && string.Equals(request.CredentialType, "ACCESS_CODE", StringComparison.OrdinalIgnoreCase)
+            && cleanPin.Length == 8 && cleanPin.All(c => c >= '0' && c <= '9'))
         {
-            var hash = OnlineTicket.HashPin(request.Payload);
+            var hash = OnlineTicket.HashPin(cleanPin);
             var grants = await _context.PickupDelegations.Include(x => x.Booking).ThenInclude(b => b.Locker)
                 .Include(x => x.Booking).ThenInclude(b => b.Payments)
                 .Include(x => x.Booking).ThenInclude(b => b.AccessCredential)
@@ -415,6 +448,7 @@ public class KioskService : IKioskService
             CreatedAt = DateTime.UtcNow
         });
         await _context.SaveChangesAsync();
+        try { await _notificationService.NotifyOpsNotificationsChangedAsync(); } catch { }
         return ApiResponse<bool>.SuccessResponse(true, "Đã gửi ảnh. Vui lòng chờ nhân viên xác nhận.");
     }
 

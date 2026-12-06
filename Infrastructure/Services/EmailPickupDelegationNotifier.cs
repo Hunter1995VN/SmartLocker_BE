@@ -36,21 +36,82 @@ public class EmailPickupDelegationNotifier(IOptionsSnapshot<SmtpSettings> option
             var message = new MimeMessage();
             message.From.Add(new MailboxAddress(fromName, fromEmail));
             message.To.Add(recipient);
-            message.Subject = "[SmartLocker] Mã lấy hành lý hộ";
+            message.Subject = $"[SmartLocker] Delegated Pickup PIN – #{bookingCode}";
             var vietnam = TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(expiresAtUtc, DateTimeKind.Utc), VietnamTimeZone());
             var spaced = $"{pin[..4]} {pin[4..]}";
-            message.Body = new BodyBuilder
+            var safeStation = WebUtility.HtmlEncode(stationName);
+            var safeBooking = WebUtility.HtmlEncode(bookingCode);
+            var expiresText = $"{vietnam:HH:mm dd/MM/yyyy} (GMT+7)";
+
+            var bodyBuilder = new BodyBuilder
             {
-                TextBody = $"Bạn được ủy quyền lấy hành lý tại {stationName} (đơn {bookingCode}).\n" +
-                           $"Mã 8 số, dùng một lần: {spaced}\n" +
-                           $"Hết hạn lúc {vietnam:HH:mm dd/MM/yyyy}. Nhập mã tại kiosk của đúng trạm này. Không chia sẻ mã cho người khác.",
-                HtmlBody = $"<div style='font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#0f1b2a'>" +
-                           $"<h2 style='margin:0 0 8px'>Mã lấy hành lý hộ</h2>" +
-                           $"<p>Bạn được ủy quyền lấy hành lý tại <strong>{WebUtility.HtmlEncode(stationName)}</strong> (đơn {WebUtility.HtmlEncode(bookingCode)}).</p>" +
-                           $"<p style='font-size:34px;font-weight:700;letter-spacing:6px;margin:16px 0'>{spaced}</p>" +
-                           $"<p>Dùng một lần, hết hạn lúc <strong>{vietnam:HH:mm dd/MM/yyyy}</strong>. Nhập mã tại kiosk của đúng trạm này.</p>" +
-                           $"<p style='color:#5a6b7d;font-size:13px'>Không chia sẻ mã cho người khác.</p></div>",
-            }.ToMessageBody();
+                TextBody =
+                    $"SmartLocker — Delegated Pickup Authorization\n\n" +
+                    $"You have been authorized to pick up luggage at {stationName} (Booking #{bookingCode}).\n\n" +
+                    $"One-time 8-digit Pickup PIN: {spaced}\n" +
+                    $"Valid until: {expiresText}\n\n" +
+                    $"How to collect at the Kiosk:\n" +
+                    $"1. Go to the SmartLocker Kiosk at {stationName}.\n" +
+                    $"2. Select \"Pick Up\" (Check-out) and choose \"Enter PIN\".\n" +
+                    $"3. Enter the 8-digit PIN above, take all items, and close the locker door firmly.\n\n" +
+                    $"Security notice: This PIN is valid for single use only at the exact station. Do not share it with anyone else.",
+                HtmlBody = $@"
+<div style=""font-family: 'Segoe UI', Arial, sans-serif; max-width: 560px; margin: 0 auto; background: #f8f9ff; padding: 20px; border-radius: 16px;"">
+  <div style=""background: linear-gradient(135deg, #2563eb, #004ac6); padding: 28px 24px; text-align: center; border-radius: 16px 16px 0 0;"">
+    {EmailBrandHelper.LogoImgHtml}
+    <h1 style=""color: #ffffff; margin: 0; font-size: 24px; letter-spacing: -0.3px;"">SmartLocker</h1>
+    <p style=""color: rgba(255,255,255,0.88); margin: 6px 0 0; font-size: 13px; font-weight: 600;"">Delegated Pickup Authorization</p>
+  </div>
+  <div style=""background: #ffffff; border: 1px solid #e2e8f0; border-top: none; border-radius: 0 0 16px 16px; padding: 26px 24px;"">
+    <h2 style=""margin: 0 0 10px; color: #0b1c30; font-size: 19px;"">Authorized Luggage Pickup Code</h2>
+    <p style=""margin: 0 0 18px; color: #334155; font-size: 14px; line-height: 1.6;"">
+      You have been authorized to pick up luggage at <strong>{safeStation}</strong> for booking <strong style=""font-family: monospace;"">#{safeBooking}</strong>.
+    </p>
+
+    <div style=""background: #f8fafc; border: 2px dashed #2563eb; border-radius: 12px; padding: 18px 16px; text-align: center; margin-bottom: 20px;"">
+      <div style=""font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: #2563eb; margin-bottom: 6px;"">One-time 8-digit Pickup PIN</div>
+      <div style=""font-size: 34px; font-weight: 800; letter-spacing: 6px; color: #0b1c30; font-family: 'Courier New', monospace;"">{spaced}</div>
+      <div style=""font-size: 12px; color: #64748b; margin-top: 6px;"">Valid until <strong>{expiresText}</strong></div>
+    </div>
+
+    <table style=""width: 100%; border-collapse: collapse; margin-bottom: 20px; border: 1px solid #e2e8f0; border-radius: 8px;"">
+      <tr>
+        <td style=""padding: 10px 12px; color: #64748b; font-size: 13px; border-bottom: 1px solid #e2e8f0;"">Booking Code</td>
+        <td style=""padding: 10px 12px; color: #0f172a; font-size: 13px; font-weight: 700; font-family: monospace; text-align: right; border-bottom: 1px solid #e2e8f0;"">#{safeBooking}</td>
+      </tr>
+      <tr>
+        <td style=""padding: 10px 12px; color: #64748b; font-size: 13px; border-bottom: 1px solid #e2e8f0;"">Station</td>
+        <td style=""padding: 10px 12px; color: #0f172a; font-size: 13px; font-weight: 600; text-align: right; border-bottom: 1px solid #e2e8f0;"">{safeStation}</td>
+      </tr>
+      <tr>
+        <td style=""padding: 10px 12px; color: #64748b; font-size: 13px; border-bottom: 1px solid #e2e8f0;"">Expires At</td>
+        <td style=""padding: 10px 12px; color: #b45309; font-size: 13px; font-weight: 700; text-align: right; border-bottom: 1px solid #e2e8f0;"">{expiresText}</td>
+      </tr>
+      <tr>
+        <td style=""padding: 10px 12px; color: #64748b; font-size: 13px;"">Usage Policy</td>
+        <td style=""padding: 10px 12px; color: #0f172a; font-size: 13px; font-weight: 600; text-align: right;"">Single-use at station Kiosk</td>
+      </tr>
+    </table>
+
+    <div style=""background: #eff6ff; border-left: 3px solid #2563eb; border-radius: 8px; padding: 14px 16px; margin-bottom: 18px;"">
+      <div style=""font-size: 13px; font-weight: 700; color: #1e3a8a; margin-bottom: 6px;"">How to collect at the Kiosk:</div>
+      <ol style=""margin: 0; padding-left: 18px; color: #1e293b; font-size: 13px; line-height: 1.65;"">
+        <li>Go to the SmartLocker Kiosk at <strong>{safeStation}</strong>.</li>
+        <li>Select <strong>Pick Up (Check-out)</strong> and choose <strong>Enter PIN</strong>.</li>
+        <li>Enter the 8-digit PIN above, collect all luggage, and close the door firmly.</li>
+      </ol>
+    </div>
+
+    <p style=""margin: 0; color: #64748b; font-size: 12px; line-height: 1.5;"">
+      Security notice: Do not share this code with anyone else. Need assistance? Contact our 24/7 Support Hotline at 1900 1234 or support@smartlocker.vn.
+    </p>
+    <hr style=""border: none; border-top: 1px solid #e2e8f0; margin: 18px 0 12px;"" />
+    <p style=""margin: 0; color: #94a3b8; font-size: 11px; text-align: center;"">&copy; 2026 SmartLocker. Smart Luggage Storage Network.</p>
+  </div>
+</div>"
+            };
+            EmailBrandHelper.AttachLogo(bodyBuilder);
+            message.Body = bodyBuilder.ToMessageBody();
 
             using var smtp = new SmtpClient();
             await smtp.ConnectAsync(settings.Host, settings.Port, MailKit.Security.SecureSocketOptions.StartTls, ct);

@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using Application.DTOs.Booking;
 using Application.DTOs.Common;
 using Application.DTOs.Payment;
+using Application.DTOs.Refund;
 using Application.Interfaces;
 using Domain.Entities;
 using Domain.Enums;
@@ -20,6 +21,8 @@ public class BookingService : IBookingService
     private readonly IOfflineTicketService _offlineTicketService;
     private readonly IAccessPinProtector? _pinProtector;
     private readonly IPromotionVoucherService? _promotionService;
+    private readonly IUserAlertService? _userAlertService;
+    private readonly ILockerNotificationService? _notifications;
     private readonly ILogger<BookingService> _logger;
 
     public BookingService(
@@ -29,7 +32,10 @@ public class BookingService : IBookingService
         IPaymentService paymentService,
         IOfflineTicketService offlineTicketService,
         ILogger<BookingService> logger,
-        IPromotionVoucherService? promotionService = null, IAccessPinProtector? pinProtector = null)
+        IPromotionVoucherService? promotionService = null,
+        IAccessPinProtector? pinProtector = null,
+        IUserAlertService? userAlertService = null,
+        ILockerNotificationService? notifications = null)
     {
         _context = context;
         _pricingService = pricingService;
@@ -39,6 +45,8 @@ public class BookingService : IBookingService
         _logger = logger;
         _promotionService = promotionService;
         _pinProtector = pinProtector;
+        _userAlertService = userAlertService;
+        _notifications = notifications;
     }
 
     /// <summary>
@@ -55,6 +63,9 @@ public class BookingService : IBookingService
 
         if (request.StartAt < DateTime.UtcNow.AddMinutes(-2))
             return ApiResponse<CreateBookingResponse>.ErrorResponse("Thời gian bắt đầu không được ở trong quá khứ. Vui lòng chọn lại giờ hiện tại hoặc trong tương lai.");
+
+        if (request.StartAt > DateTime.UtcNow.AddDays(30).AddMinutes(5))
+            return ApiResponse<CreateBookingResponse>.ErrorResponse("Chỉ hỗ trợ đặt trước tối đa 30 ngày kể từ hôm nay.");
 
         var durationHours = (request.EndAt - request.StartAt).TotalHours;
 
@@ -75,6 +86,19 @@ public class BookingService : IBookingService
         if (station == null || station.Status != StationStatus.ACTIVE)
             return ApiResponse<CreateBookingResponse>.ErrorResponse("Trạm không hoạt động.");
 
+        // Validate station operating hours (GMT+7)
+        var vnStartTime = TimeOnly.FromDateTime(DateTime.SpecifyKind(request.StartAt, DateTimeKind.Utc).AddHours(7));
+        var is24hStation = station.OpensAt == TimeOnly.MinValue && station.ClosesAt >= new TimeOnly(23, 59);
+        if (!is24hStation && station.OpensAt != station.ClosesAt)
+        {
+            var withinHours = station.OpensAt < station.ClosesAt
+                ? (vnStartTime >= station.OpensAt && vnStartTime <= station.ClosesAt)
+                : (vnStartTime >= station.OpensAt || vnStartTime <= station.ClosesAt);
+            if (!withinHours)
+                return ApiResponse<CreateBookingResponse>.ErrorResponse(
+                    $"Giờ đến ({vnStartTime:HH:mm}) nằm ngoài giờ hoạt động của trạm ({station.OpensAt:HH:mm} - {station.ClosesAt:HH:mm}).");
+        }
+
         // Get pricing policy
         var policy = await _pricingService.GetActivePolicyAsync(request.StationId, lockerSize);
         if (policy == null)
@@ -85,11 +109,13 @@ public class BookingService : IBookingService
         if (durationHours < policy.MinHours || durationHours > policy.MaxHours)
             return ApiResponse<CreateBookingResponse>.ErrorResponse($"Thời gian đặt phải từ {policy.MinHours} đến {policy.MaxHours} giờ.");
 
-        // Transaction with UPDLOCK for slot availability
+        // Transaction with UPDLOCK for slot availability (15-minute hold blocks other users)
         var strategy = _context.Database.CreateExecutionStrategy();
-        return await strategy.ExecuteAsync(async () =>
+        var createResponse = await strategy.ExecuteAsync(async () =>
         {
-            using var transaction = await _context.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+            using var transaction = _context.Database.IsRelational()
+                ? await _context.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable)
+                : null;
             try
             {
                 // Count bookable lockers
@@ -98,29 +124,36 @@ public class BookingService : IBookingService
                     .Where(l => l.Size == lockerSize)
                     .CountAsync();
 
-                // Count overlapping active bookings with lock
-                var activeCount = await _context.Bookings
-                    .FromSqlRaw(@"SELECT * FROM Bookings WITH (UPDLOCK, HOLDLOCK) 
-                                  WHERE StationId = {0} AND Size = {1} 
-                                  AND LockerId IS NULL
-                                  AND (Status = 'CONFIRMED' OR (Status = 'PENDING_PAYMENT' AND PaymentExpiresAt > {4}))
-                                  AND StartAt < {2} AND EndAt > {3}",
-                                  request.StationId, lockerSize.ToString(), request.EndAt, request.StartAt, now)
-                    .CountAsync();
+                // Count overlapping active bookings with lock (including active 15-minute PENDING_PAYMENT holds)
+                var activeCount = _context.Database.IsRelational()
+                    ? await _context.Bookings
+                        .FromSqlRaw(@"SELECT * FROM Bookings WITH (UPDLOCK, HOLDLOCK) 
+                                      WHERE StationId = {0} AND Size = {1} 
+                                      AND LockerId IS NULL
+                                      AND (Status = 'CONFIRMED' OR (Status = 'PENDING_PAYMENT' AND PaymentExpiresAt > {4}))
+                                      AND StartAt < {2} AND EndAt > {3}",
+                                      request.StationId, lockerSize.ToString(), request.EndAt, request.StartAt, now)
+                        .CountAsync()
+                    : await _context.Bookings
+                        .CountAsync(b => b.StationId == request.StationId && b.Size == lockerSize
+                            && b.LockerId == null
+                            && (b.Status == BookingStatus.CONFIRMED
+                                || (b.Status == BookingStatus.PENDING_PAYMENT && b.PaymentExpiresAt > now))
+                            && b.StartAt < request.EndAt && b.EndAt > request.StartAt);
 
                 if (totalLockers - activeCount <= 0)
-                    return ApiResponse<CreateBookingResponse>.ErrorResponse("Không còn tủ trống cho kích thước này.");
+                    return ApiResponse<CreateBookingResponse>.ErrorResponse("Không còn tủ trống cho kích thước này (tủ có thể đang được khách hàng khác giữ chỗ).");
 
-                // Generate booking & base amount
-                var bookingCode = "BK-" + DateTime.UtcNow.ToString("yyyyMMdd") + "-" + new Random().Next(1000, 9999);
+                // Generate booking & base amount (giữ chỗ 15 phút)
+                var bookingCode = "BK-" + now.ToString("yyyyMMdd") + "-" + new Random().Next(1000, 9999);
                 var originalAmount = await _pricingService.CalculateBookingPriceAsync(request.StationId, lockerSize, request.StartAt, request.EndAt);
                 var finalAmount = originalAmount;
                 var discountAmount = 0m;
                 string? appliedVoucherCode = null;
-                var expiresAt = DateTime.UtcNow.AddMinutes(10);
+                var expiresAt = now.AddMinutes(15);
 
                 // PayOS orderCode phải là long — dùng timestamp + random
-                var orderCode = long.Parse(DateTime.UtcNow.ToString("yyMMddHHmm") + new Random().Next(1000, 9999).ToString());
+                var orderCode = long.Parse(now.ToString("yyMMddHHmm") + new Random().Next(1000, 9999).ToString());
 
                 var booking = new Booking
                 {
@@ -151,7 +184,7 @@ public class BookingService : IBookingService
 
                     if (!redeemRes.Success || redeemRes.Data == null)
                     {
-                        await transaction.RollbackAsync();
+                        if (transaction != null) await transaction.RollbackAsync();
                         return ApiResponse<CreateBookingResponse>.ErrorResponse(
                             redeemRes.Message ?? "Không thể áp dụng mã giảm giá cho đơn đặt tủ này.");
                     }
@@ -183,7 +216,7 @@ public class BookingService : IBookingService
                 payment.GatewayTxnId = paymentResult.PaymentLinkId;
                 await _context.SaveChangesAsync();
 
-                await transaction.CommitAsync();
+                if (transaction != null) await transaction.CommitAsync();
 
                 return ApiResponse<CreateBookingResponse>.SuccessResponse(new CreateBookingResponse
                 {
@@ -201,16 +234,35 @@ public class BookingService : IBookingService
                     Bin = paymentResult.Bin,
                     OrderCode = orderCode
                 }, appliedVoucherCode != null
-                    ? $"Tạo đặt tủ thành công (đã áp mã {appliedVoucherCode} giảm {discountAmount:N0}đ). Vui lòng thanh toán trong 10 phút."
-                    : "Tạo đặt tủ thành công. Vui lòng thanh toán trong 10 phút.");
+                    ? $"Đặt tủ thành công (đã áp mã {appliedVoucherCode} giảm {discountAmount:N0}đ). Hệ thống sẽ giữ trạng thái đặt tủ trong vòng 15 phút, vui lòng hoàn thành thanh toán để sử dụng dịch vụ."
+                    : "Hệ thống sẽ giữ trạng thái đặt tủ trong vòng 15 phút, và yêu cầu khách hàng phải hoàn thành nghiệp vụ thanh toán thì mới sử dụng được dịch vụ.");
             }
             catch (Exception ex)
             {
-                await transaction.RollbackAsync();
+                if (transaction != null) await transaction.RollbackAsync();
                 _logger.LogError(ex, "Error creating booking");
                 return ApiResponse<CreateBookingResponse>.ErrorResponse("Lỗi hệ thống khi tạo đặt tủ.");
             }
         });
+
+        // Gửi Notification & Gmail giữ chỗ 15 phút sau khi transaction đã commit thành công
+        if (createResponse.Success && createResponse.Data != null && _userAlertService != null)
+        {
+            var data = createResponse.Data;
+            var expiresVn = DateTime.SpecifyKind(data.PaymentExpiresAt, DateTimeKind.Utc).AddHours(7).ToString("HH:mm dd/MM/yyyy");
+            await _userAlertService.NotifyUserAsync(
+                userId,
+                UserAlertCategory.BookingConfirm,
+                "BOOKING_HOLD_15M",
+                $"Giữ chỗ tủ 15 phút – Đơn {data.BookingCode}",
+                $"Hệ thống sẽ giữ trạng thái đặt tủ trong vòng 15 phút (đến {expiresVn}), và yêu cầu khách hàng phải hoàn thành nghiệp vụ thanh toán ({data.Amount:N0} VNĐ) thì mới sử dụng được dịch vụ. Trạm: {station.Name} (Cỡ {lockerSize}). Trong thời gian giữ chỗ, người dùng khác không thể đặt tủ này.",
+                $"15-Minute Locker Hold – #{data.BookingCode}",
+                $"Your size {lockerSize} locker at {station.Name} is reserved exclusively for 15 minutes (until {expiresVn} GMT+7). Please complete payment ({data.Amount:N0} VND) to activate your booking.",
+                bookingId: data.BookingId,
+                deepLink: $"/booking-payment?bookingId={data.BookingId}");
+        }
+
+        return createResponse;
     }
 
     /// <summary>
@@ -377,6 +429,7 @@ public class BookingService : IBookingService
             if (booking == null) return ApiResponse<CreateBookingResponse>.ErrorResponse("Không tìm thấy đặt tủ.");
             if (booking.UserId != userId) return ApiResponse<CreateBookingResponse>.ErrorResponse("Không có quyền.");
             if (booking.Status != BookingStatus.STORED) return ApiResponse<CreateBookingResponse>.ErrorResponse("Chỉ có thể gia hạn khi đang gửi đồ (trạng thái STORED).");
+            if (LostItemCaseStore.IsReturnBookingCode(booking.BookingCode)) return ApiResponse<CreateBookingResponse>.ErrorResponse("Đơn trả đồ thất lạc không thể gia hạn. Vui lòng lấy đồ trước hạn hoặc liên hệ nhân viên.");
             if (request.NewEndAt <= booking.EndAt) return ApiResponse<CreateBookingResponse>.ErrorResponse("Thời gian gia hạn phải lớn hơn thời gian kết thúc hiện tại.");
 
             var existingPendingPayment = await _context.Payments
@@ -388,8 +441,27 @@ public class BookingService : IBookingService
 
             if (existingPendingPayment != null)
             {
-                if (existingPendingPayment.CreatedAt >= DateTime.UtcNow.AddMinutes(-15) && !string.IsNullOrEmpty(existingPendingPayment.PaymentLink))
+                string? cachedQr = null;
+                string? cachedAccNum = null;
+                string? cachedAccName = null;
+                string? cachedBin = null;
+                if (!string.IsNullOrEmpty(existingPendingPayment.WebhookPayload))
                 {
+                    try
+                    {
+                        var cachedJson = System.Text.Json.JsonDocument.Parse(existingPendingPayment.WebhookPayload).RootElement;
+                        if (cachedJson.TryGetProperty("QrCode", out var qrEl)) cachedQr = qrEl.GetString();
+                        if (cachedJson.TryGetProperty("AccountNumber", out var anEl)) cachedAccNum = anEl.GetString();
+                        if (cachedJson.TryGetProperty("AccountName", out var anmEl)) cachedAccName = anmEl.GetString();
+                        if (cachedJson.TryGetProperty("Bin", out var binEl)) cachedBin = binEl.GetString();
+                    }
+                    catch { /* ignore malformed payload */ }
+                }
+
+                if (existingPendingPayment.CreatedAt >= DateTime.UtcNow.AddMinutes(-15)
+                    && !string.IsNullOrEmpty(existingPendingPayment.PaymentLink))
+                {
+                    long.TryParse(existingPendingPayment.OrderCode, out var existingOrderCode);
                     _logger.LogInformation("TC_BKO_20: Reusing existing pending extension payment for booking {BookingId}, orderCode {OrderCode}", 
                         booking.Id, existingPendingPayment.OrderCode);
                     return ApiResponse<CreateBookingResponse>.SuccessResponse(new CreateBookingResponse
@@ -397,11 +469,21 @@ public class BookingService : IBookingService
                         BookingId = booking.Id,
                         BookingCode = booking.BookingCode,
                         Amount = existingPendingPayment.Amount,
-                        PaymentUrl = existingPendingPayment.PaymentLink
+                        PaymentUrl = existingPendingPayment.PaymentLink,
+                        PaymentExpiresAt = existingPendingPayment.ExpiresAt ?? existingPendingPayment.CreatedAt.AddMinutes(15),
+                        QrCode = cachedQr,
+                        AccountNumber = cachedAccNum,
+                        AccountName = cachedAccName,
+                        Bin = cachedBin,
+                        OrderCode = existingOrderCode
                     }, "Đã có yêu cầu thanh toán gia hạn đang chờ xử lý. Đang chuyển hướng...");
                 }
                 else
                 {
+                    if (long.TryParse(existingPendingPayment.OrderCode, out var staleCode))
+                    {
+                        await _paymentGateway.CancelPaymentLinkAsync(staleCode, "Replaced stale extension payment");
+                    }
                     existingPendingPayment.Status = PaymentStatus.EXPIRED;
                     await _context.SaveChangesAsync();
                 }
@@ -417,7 +499,9 @@ public class BookingService : IBookingService
             var amount = await _pricingService.CalculateExtensionPriceAsync(booking, request.NewEndAt);
             if (booking.IsOverdue) amount += _pricingService.CalculateOverdueFee(booking, policy);
 
-            var orderCode = long.Parse(DateTime.UtcNow.ToString("yyMMddHHmm") + new Random().Next(1000, 9999).ToString());
+            var now = DateTime.UtcNow;
+            var expiresAt = now.AddMinutes(15);
+            var orderCode = long.Parse(now.ToString("yyMMddHHmm") + new Random().Next(1000, 9999).ToString());
             var payment = new Payment
             {
                 BookingId = booking.Id,
@@ -425,17 +509,27 @@ public class BookingService : IBookingService
                 Status = PaymentStatus.PENDING,
                 Amount = amount,
                 OrderCode = orderCode.ToString(),
+                ExpiresAt = expiresAt,
+                CreatedAt = now,
                 Gateway = "PAYOS",
-                WebhookPayload = $"{{\"NewEndAt\":\"{request.NewEndAt:O}\"}}"
+                WebhookPayload = System.Text.Json.JsonSerializer.Serialize(new { NewEndAt = request.NewEndAt })
             };
             _context.Payments.Add(payment);
             await _context.SaveChangesAsync();
 
-            var (checkoutUrl, paymentLinkId) = await _paymentGateway.CreatePaymentLinkAsync(
+            var paymentResult = await _paymentGateway.CreatePaymentLinkAsync(
                 orderCode, (int)amount, $"Gia han {booking.BookingCode}", "", "");
 
-            payment.PaymentLink = checkoutUrl;
-            payment.GatewayTxnId = paymentLinkId;
+            payment.PaymentLink = paymentResult.CheckoutUrl;
+            payment.GatewayTxnId = paymentResult.PaymentLinkId;
+            payment.WebhookPayload = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                NewEndAt = request.NewEndAt,
+                paymentResult.QrCode,
+                paymentResult.AccountNumber,
+                paymentResult.AccountName,
+                paymentResult.Bin
+            });
             await _context.SaveChangesAsync();
 
             return ApiResponse<CreateBookingResponse>.SuccessResponse(new CreateBookingResponse
@@ -443,7 +537,13 @@ public class BookingService : IBookingService
                 BookingId = booking.Id,
                 BookingCode = booking.BookingCode,
                 Amount = amount,
-                PaymentUrl = checkoutUrl
+                PaymentUrl = paymentResult.CheckoutUrl,
+                PaymentExpiresAt = expiresAt,
+                QrCode = paymentResult.QrCode,
+                AccountNumber = paymentResult.AccountNumber,
+                AccountName = paymentResult.AccountName,
+                Bin = paymentResult.Bin,
+                OrderCode = orderCode
             }, "Tạo link thanh toán gia hạn thành công.");
         }
         finally
@@ -460,6 +560,7 @@ public class BookingService : IBookingService
         var booking = await _context.Bookings
             .Include(b => b.Station)
             .Include(b => b.Locker)
+            .Include(b => b.AccessCredential)
             .Include(b => b.PricingPolicy)
             .Include(b => b.Payments)
             .FirstOrDefaultAsync(b => b.Id == bookingId);
@@ -500,15 +601,44 @@ public class BookingService : IBookingService
             refundAmount = Math.Round(paidAmount * refundRate, 0);
         }
 
+        // Tài khoản nhận tiền hoàn: nếu khách có nhập thì phải hợp lệ (báo lỗi trước khi hủy, không hủy dở dang).
+        // Không nhập thì vẫn hủy được, phiếu hoàn tiền chờ khách bổ sung tài khoản.
+        SavedRefundAccountDto? refundAccount = null;
+        if (refundAmount > 0 && RefundCaseStore.HasAnyValue(request?.RefundDestination))
+        {
+            var (accountOk, accountError, account) = RefundCaseStore.Validate(request!.RefundDestination);
+            if (!accountOk) return ApiResponse<BookingDto>.ErrorResponse(accountError!);
+            refundAccount = account;
+        }
+
         booking.Status = BookingStatus.CANCELLED;
-        booking.CancellationReason = request.Reason;
+        booking.CancellationReason = request?.Reason;
         booking.CancelPolicyRate = refundRate;
         booking.UpdatedAt = now;
 
+        if (booking.AccessCredential is { IsActive: true } credential)
+        {
+            credential.IsActive = false;
+            credential.RevokedAt = now;
+            credential.RevokeReason = "Booking cancelled";
+        }
+
+        if (booking.Locker is { BusinessStatus: LockerBusinessStatus.RESERVED } reservedLocker
+            && reservedLocker.HealthStatus == LockerHealthStatus.HEALTHY
+            && !string.Equals(reservedLocker.DoorState, "OPEN", StringComparison.OrdinalIgnoreCase)
+            && !await _context.Bookings.AnyAsync(b => b.Id != bookingId && b.LockerId == reservedLocker.Id
+                && (b.Status == BookingStatus.PENDING_PAYMENT || b.Status == BookingStatus.CONFIRMED || b.Status == BookingStatus.STORED)))
+        {
+            reservedLocker.BusinessStatus = LockerBusinessStatus.AVAILABLE;
+            reservedLocker.UpdatedAt = now;
+        }
+
         if (refundAmount > 0)
         {
+            var refundPaymentId = Guid.NewGuid();
             _context.Payments.Add(new Payment
             {
+                Id = refundPaymentId,
                 BookingId = booking.Id,
                 Kind = PaymentKind.REFUND,
                 Status = PaymentStatus.PENDING,
@@ -517,6 +647,20 @@ public class BookingService : IBookingService
                 CreatedAt = now,
                 Gateway = "PAYOS"
             });
+
+            RefundCaseStore.Append(_context, new RefundCaseRecord
+            {
+                PaymentId = refundPaymentId,
+                BookingId = booking.Id,
+                UserId = userId,
+                Stage = refundAccount != null ? RefundStages.AwaitingApproval : RefundStages.AwaitingInfo,
+                BankBin = refundAccount?.BankBin,
+                BankName = refundAccount?.BankName,
+                AccountNumber = refundAccount?.AccountNumber,
+                AccountHolder = refundAccount?.AccountHolder
+            }, userId, "TRAVELER");
+            if (refundAccount != null && request!.RefundDestination!.SaveForNextTime)
+                RefundCaseStore.AppendSavedAccount(_context, userId, refundAccount);
         }
 
         var pendingPayments = await _context.Payments
@@ -531,9 +675,42 @@ public class BookingService : IBookingService
 
         await _context.SaveChangesAsync();
 
+        if (_notifications != null)
+        {
+            try { await _notifications.NotifyUserNotificationsChangedAsync(userId); } catch { }
+            if (refundAmount > 0)
+            {
+                try { await _notifications.NotifyOpsNotificationsChangedAsync(); } catch { }
+            }
+        }
+
         if (_promotionService != null && (wasPendingPayment || booking.CancelPolicyRate == 1.00m))
         {
             await _promotionService.ReleaseVoucherForBookingAsync(booking.Id, "Khách hàng hủy đơn đặt tủ");
+        }
+
+        if (_userAlertService != null)
+        {
+            var cancelledVn = DateTime.SpecifyKind(now, DateTimeKind.Utc).AddHours(7).ToString("HH:mm:ss dd/MM/yyyy");
+            var stationName = booking.Station?.Name ?? "SmartLocker";
+            var reasonText = string.IsNullOrWhiteSpace(request.Reason) ? "Khách hàng chủ động hủy đơn" : request.Reason.Trim();
+            var refundTextVi = refundAmount > 0
+                ? $"Số tiền hoàn dự kiến: {refundAmount:N0} VNĐ (tỷ lệ {refundRate * 100:0.#}%)."
+                : "Không phát sinh hoàn tiền (đơn chưa thanh toán hoặc quá điều kiện hoàn).";
+            var refundTextEn = refundAmount > 0
+                ? $"Estimated refund: {refundAmount:N0} VND ({refundRate * 100:0.#}%)."
+                : "No refund applicable.";
+
+            await _userAlertService.NotifyUserAsync(
+                userId,
+                UserAlertCategory.BookingConfirm,
+                "BOOKING_CANCELLED",
+                $"Xác nhận hủy đơn đặt tủ – {booking.BookingCode}",
+                $"Đơn đặt tủ {booking.BookingCode} (Cỡ {booking.Size}) tại {stationName} đã được hủy thành công lúc {cancelledVn} (GMT+7). Lý do: {reasonText}. {refundTextVi}",
+                $"Booking Cancelled – #{booking.BookingCode}",
+                $"Your booking #{booking.BookingCode} (Size {booking.Size}) at {stationName} was cancelled at {cancelledVn} (GMT+7). Reason: {reasonText}. {refundTextEn}",
+                bookingId: booking.Id,
+                deepLink: $"/booking-detail?bookingId={booking.Id}");
         }
 
         return await GetBookingByIdAsync(userId, bookingId);
@@ -545,6 +722,7 @@ public class BookingService : IBookingService
         var booking = await _context.Bookings
             .Include(b => b.Station)
             .Include(b => b.Locker)
+            .Include(b => b.AccessCredential)
             .Include(b => b.PricingPolicy)
             .Include(b => b.Payments)
             .FirstOrDefaultAsync(b => b.Id == bookingId);

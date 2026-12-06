@@ -128,20 +128,38 @@ Hệ thống SmartLocker có 3 kích cỡ ngăn tủ tiêu chuẩn (Kích thư�
         _logger = logger;
     }
 
+    private static bool IsEnglishRequest(ChatSupportRequest request) =>
+        string.Equals(request.Language?.Trim(), "EN", StringComparison.OrdinalIgnoreCase);
+
+    private static string BuildSystemPrompt(bool isEnglish) => isEnglish
+        ? SystemPrompt + "\n\nLANGUAGE REQUIREMENT: The user's active website language is ENGLISH. You MUST reply strictly in clear, polite English."
+        : SystemPrompt + "\n\nYÊU CẦU NGÔN NGỮ: Giao diện người dùng đang là TIẾNG VIỆT. Bạn PHẢI trả lời hoàn toàn bằng tiếng Việt tự nhiên, lịch sự.";
+
     public async Task<ChatSupportResponse> SendMessageAsync(ChatSupportRequest request, CancellationToken cancellationToken = default)
     {
+        var isEnglish = IsEnglishRequest(request);
+
         // 0. Chặn tuyệt đối câu hỏi ngoài phạm vi trang web / dịch vụ SmartLocker (ẩm thực, du lịch, code...)
         if (IsExplicitlyOutOfScope(request.Message))
         {
             return new ChatSupportResponse
             {
-                Reply = "Dạ em là trợ lý ảo chuyên hỗ trợ dịch vụ gửi đồ thông minh SmartLocker. Em chỉ có thể giải đáp các thông tin liên quan đến trạm tủ, kích thước, bảng giá, cách đặt & mở tủ và hướng dẫn sử dụng trên website www.smartlocker.id.vn thôi ạ! 😊\n\nAnh/chị cần em hỗ trợ gì về dịch vụ SmartLocker tại Đà Nẵng không ạ?",
-                SuggestedQuestions = new List<string>
-                {
-                    "Bảng giá thuê tủ các size?",
-                    "Cách đặt tủ trên website?",
-                    "Vị trí các trạm tại Đà Nẵng?"
-                }
+                Reply = isEnglish
+                    ? "I'm SmartLocker's virtual assistant. I can only help with SmartLocker stations, locker sizes, pricing, booking, QR/PIN unlock, and website usage on www.smartlocker.id.vn! 😊\n\nHow can I assist you with storing or picking up your luggage today?"
+                    : "Dạ em là trợ lý ảo chuyên hỗ trợ dịch vụ gửi đồ thông minh SmartLocker. Em chỉ có thể giải đáp các thông tin liên quan đến trạm tủ, kích thước, bảng giá, cách đặt & mở tủ và hướng dẫn sử dụng trên website www.smartlocker.id.vn thôi ạ! 😊\n\nAnh/chị cần em hỗ trợ gì về dịch vụ SmartLocker tại Đà Nẵng không ạ?",
+                SuggestedQuestions = isEnglish
+                    ? new List<string>
+                    {
+                        "Locker rental prices by size?",
+                        "How to book a locker online?",
+                        "Station locations in Da Nang?"
+                    }
+                    : new List<string>
+                    {
+                        "Bảng giá thuê tủ các size?",
+                        "Cách đặt tủ trên website?",
+                        "Vị trí các trạm tại Đà Nẵng?"
+                    }
             };
         }
 
@@ -189,9 +207,10 @@ Hệ thống SmartLocker có 3 kích cỡ ngăn tủ tiêu chuẩn (Kích thư�
             var model = _config["Grok:Model"] ?? "grok-2-latest";
             var url = "https://api.x.ai/v1/chat/completions";
 
+            var isEnglish = IsEnglishRequest(request);
             var messages = new List<object>
             {
-                new { role = "system", content = SystemPrompt }
+                new { role = "system", content = BuildSystemPrompt(isEnglish) }
             };
 
             if (request.History != null && request.History.Count > 0)
@@ -223,7 +242,11 @@ Hệ thống SmartLocker có 3 kích cỡ ngăn tủ tiêu chuẩn (Kích thư�
             {
                 var err = await response.Content.ReadAsStringAsync(cancellationToken);
                 _logger.LogError("Grok API call failed with status {StatusCode}: {ErrorBody}", response.StatusCode, err);
-                return GetFallbackResponse("Dạ hiện tại đường truyền kết nối AI đang bận. Anh/chị có thể liên hệ ngay Hotline 1900 8888 để được hỗ trợ nhé!");
+                return GetFallbackResponse(
+                    isEnglish
+                        ? "Our AI assistant is temporarily busy. Please contact our Hotline 1900 1234 for immediate support!"
+                        : "Dạ hiện tại đường truyền kết nối AI đang bận. Anh/chị có thể liên hệ ngay Hotline 1900 1234 để được hỗ trợ nhé!",
+                    isEnglish);
             }
 
             var result = await response.Content.ReadFromJsonAsync<GrokApiResponse>(cancellationToken: cancellationToken);
@@ -231,30 +254,44 @@ Hệ thống SmartLocker có 3 kích cỡ ngăn tủ tiêu chuẩn (Kích thư�
 
             if (string.IsNullOrWhiteSpace(replyText))
             {
-                return GetFallbackResponse("Dạ em đã nhận được yêu cầu của anh/chị, nhưng chưa thể tạo câu trả lời chi tiết ngay lúc này. Anh/chị vui lòng thử lại hoặc gọi Hotline 1900 8888 nhé!");
+                return GetFallbackResponse(
+                    isEnglish
+                        ? "We received your question but couldn't generate a detailed reply right now. Please try again or call Hotline 1900 1234!"
+                        : "Dạ em đã nhận được yêu cầu của anh/chị, nhưng chưa thể tạo câu trả lời chi tiết ngay lúc này. Anh/chị vui lòng thử lại hoặc gọi Hotline 1900 1234 nhé!",
+                    isEnglish);
             }
 
             return new ChatSupportResponse
             {
                 Reply = replyText.Trim(),
-                SuggestedQuestions = GenerateSuggestedQuestions(request.Message, replyText)
+                SuggestedQuestions = GenerateSuggestedQuestions(request.Message, replyText, isEnglish)
             };
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error while calling Grok API");
-            return GetFallbackResponse("Dạ hệ thống gặp gián đoạn tạm thời. Quý khách vui lòng liên hệ Hotline 1900 8888 để được hỗ trợ ngay ạ.");
+            var isEnglish = IsEnglishRequest(request);
+            return GetFallbackResponse(
+                isEnglish
+                    ? "The system is experiencing a temporary interruption. Please contact Hotline 1900 1234 for immediate assistance."
+                    : "Dạ hệ thống gặp gián đoạn tạm thời. Quý khách vui lòng liên hệ Hotline 1900 1234 để được hỗ trợ ngay ạ.",
+                isEnglish);
         }
     }
 
     private async Task<ChatSupportResponse> CallGeminiAsync(ChatSupportRequest request, CancellationToken cancellationToken)
     {
+        var isEnglish = IsEnglishRequest(request);
         var apiKey = ResolveGeminiKey();
 
         if (string.IsNullOrWhiteSpace(apiKey))
         {
             _logger.LogWarning("Gemini API key is not configured.");
-            return GetFallbackResponse("Hệ thống trợ lý AI hiện đang được bảo trì cấu hình. Quý khách vui lòng liên hệ Hotline 1900 8888 để được hỗ trợ tức thì.");
+            return GetFallbackResponse(
+                isEnglish
+                    ? "The AI assistant is currently under maintenance. Please contact Hotline 1900 1234 for immediate support."
+                    : "Hệ thống trợ lý AI hiện đang được bảo trì cấu hình. Quý khách vui lòng liên hệ Hotline 1900 1234 để được hỗ trợ tức thì.",
+                isEnglish);
         }
 
         var candidateModels = new List<string>();
@@ -300,7 +337,7 @@ Hệ thống SmartLocker có 3 kích cỡ ngăn tủ tiêu chuẩn (Kích thư�
         {
             system_instruction = new
             {
-                parts = new[] { new { text = SystemPrompt } }
+                parts = new[] { new { text = BuildSystemPrompt(isEnglish) } }
             },
             contents = contents,
             generationConfig = new
@@ -332,7 +369,7 @@ Hệ thống SmartLocker có 3 kích cỡ ngăn tủ tiêu chuẩn (Kích thư�
                     return new ChatSupportResponse
                     {
                         Reply = replyText.Trim(),
-                        SuggestedQuestions = GenerateSuggestedQuestions(request.Message, replyText)
+                        SuggestedQuestions = GenerateSuggestedQuestions(request.Message, replyText, isEnglish)
                     };
                 }
             }
@@ -342,7 +379,11 @@ Hệ thống SmartLocker có 3 kích cỡ ngăn tủ tiêu chuẩn (Kích thư�
             }
         }
 
-        return GetFallbackResponse("Dạ hiện tại đường truyền kết nối AI đang bận. Anh/chị có thể liên hệ ngay Hotline 1900 8888 hoặc chọn các câu hỏi thường gặp bên dưới để em hỗ trợ nhé!");
+        return GetFallbackResponse(
+            isEnglish
+                ? "Our AI assistant is temporarily busy. Please contact Hotline 1900 1234 or pick one of the quick questions below!"
+                : "Dạ hiện tại đường truyền kết nối AI đang bận. Anh/chị có thể liên hệ ngay Hotline 1900 1234 hoặc chọn các câu hỏi thường gặp bên dưới để em hỗ trợ nhé!",
+            isEnglish);
     }
 
     private string ResolveGrokKey()
@@ -375,25 +416,69 @@ Hệ thống SmartLocker có 3 kích cỡ ngăn tủ tiêu chuẩn (Kích thư�
         }
     }
 
-    private static ChatSupportResponse GetFallbackResponse(string message)
+    private static ChatSupportResponse GetFallbackResponse(string message, bool isEnglish = false)
     {
         return new ChatSupportResponse
         {
             Reply = message,
-            SuggestedQuestions = new List<string>
-            {
-                "Bảng giá thuê tủ các size?",
-                "Cách đặt và nhận tủ tại trạm?",
-                "Gia hạn thêm giờ gửi đồ",
-                "Quy định hàng cấm gửi"
-            }
+            SuggestedQuestions = isEnglish
+                ? new List<string>
+                {
+                    "Locker rental prices by size?",
+                    "How to book and check in?",
+                    "How to extend storage hours",
+                    "Prohibited items policy"
+                }
+                : new List<string>
+                {
+                    "Bảng giá thuê tủ các size?",
+                    "Cách đặt và nhận tủ tại trạm?",
+                    "Gia hạn thêm giờ gửi đồ",
+                    "Quy định hàng cấm gửi"
+                }
         };
     }
 
-    private static List<string> GenerateSuggestedQuestions(string userQuestion, string reply)
+    private static List<string> GenerateSuggestedQuestions(string userQuestion, string reply, bool isEnglish = false)
     {
         var suggestions = new List<string>();
         var q = (userQuestion + " " + reply).ToLowerInvariant();
+
+        if (isEnglish)
+        {
+            if (q.Contains("size") || q.Contains("dimension") || q.Contains("cm") || q.Contains("kích thước"))
+            {
+                suggestions.Add("Locker rental prices by size?");
+                suggestions.Add("Which size fits a 28-inch suitcase?");
+                suggestions.Add("How to book a locker online?");
+            }
+            else if (q.Contains("price") || q.Contains("pricing") || q.Contains("rate") || q.Contains("giá"))
+            {
+                suggestions.Add("How to book a locker online?");
+                suggestions.Add("How to check in at the Kiosk?");
+                suggestions.Add("Overdue rules and extra fees");
+            }
+            else if (q.Contains("book") || q.Contains("kiosk") || q.Contains("pin") || q.Contains("qr"))
+            {
+                suggestions.Add("How to extend storage hours?");
+                suggestions.Add("Can I open the locker offline?");
+                suggestions.Add("Can someone else pick up my luggage?");
+            }
+            else if (q.Contains("extend") || q.Contains("overdue") || q.Contains("fee"))
+            {
+                suggestions.Add("How long is the free grace period?");
+                suggestions.Add("What happens after 72 hours overdue?");
+                suggestions.Add("VietQR payment methods");
+            }
+            else
+            {
+                suggestions.Add("Locker prices for Size S, M, L");
+                suggestions.Add("Booking and Kiosk pickup guide");
+                suggestions.Add("What items are prohibited?");
+                suggestions.Add("24/7 emergency support hotline");
+            }
+            return suggestions;
+        }
 
         if (q.Contains("kích thước") || q.Contains("kích cỡ") || q.Contains("rộng") || q.Contains("sâu") || q.Contains("cao"))
         {

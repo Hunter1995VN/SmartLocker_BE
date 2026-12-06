@@ -13,7 +13,8 @@ public sealed record DoorEvent(int SchemaVersion, Guid EventId, string DeviceCod
 public sealed class DoorEventHandler(
     ISmartLockerDbContext db, 
     ILockerNotificationService notificationService,
-    ILogger<DoorEventHandler> logger)
+    ILogger<DoorEventHandler> logger,
+    IUserAlertService? userAlertService = null)
 {
     public static DoorEvent Parse(string topic, string payload, DateTimeOffset now)
     {
@@ -47,7 +48,9 @@ public sealed class DoorEventHandler(
         
         // Find locker to update and notify
         var locker = await db.Lockers
+            .Include(l => l.Station)
             .Include(l => l.Bookings).ThenInclude(b => b.AccessCredential)
+            .Include(l => l.Bookings).ThenInclude(b => b.Payments)
             .FirstOrDefaultAsync(l => l.Id == message.LockerId
                 && db.IoTDevices.Any(d => d.Id == l.IoTDeviceId
                     && d.DeviceCode == message.DeviceCode && d.StationId == l.StationId), ct);
@@ -74,6 +77,9 @@ public sealed class DoorEventHandler(
         locker.LastDoorEventAt = timestamp;
         locker.UpdatedAt = DateTime.UtcNow;
 
+        Booking? storedBooking = null;
+        Booking? completedBooking = null;
+        var transitionedBookingUserId = default(Guid);
         if (activeBooking != null)
         {
             if (message.DoorState == "CLOSED" && previousDoorState == "OPEN")
@@ -95,6 +101,8 @@ public sealed class DoorEventHandler(
                         activeBooking.Status = BookingStatus.STORED;
                         activeBooking.UpdatedAt = DateTime.UtcNow;
                         locker.BusinessStatus = LockerBusinessStatus.OCCUPIED;
+                        storedBooking = activeBooking;
+                        transitionedBookingUserId = activeBooking.UserId;
                         logger.LogInformation("Booking {BookingCode} transitioned to STORED upon door close.", activeBooking.BookingCode);
                     }
                 }
@@ -107,6 +115,8 @@ public sealed class DoorEventHandler(
                     activeBooking.UpdatedAt = DateTime.UtcNow;
                     // Keep the short-lived session for read-only completion polling after SignalR loss.
                     locker.BusinessStatus = LockerBusinessStatus.AVAILABLE;
+                    completedBooking = activeBooking;
+                    transitionedBookingUserId = activeBooking.UserId;
                     if (activeBooking.AccessCredential is { } credential)
                     {
                         credential.IsActive = false;
@@ -125,6 +135,54 @@ public sealed class DoorEventHandler(
         logger.LogInformation("MQTT door updated: locker {LockerCode} ({LockerId}) -> {DoorState}; event {EventId}",
             locker.LockerCode, message.LockerId, message.DoorState, message.EventId);
 
+        // Gửi Email (Gmail) & Notification trạng thái tủ theo thời gian thực tế
+        if (userAlertService != null)
+        {
+            var stationName = locker.Station?.Name ?? "SmartLocker";
+            if (storedBooking != null)
+            {
+                var startVn = DateTime.SpecifyKind(storedBooking.CheckedInAt ?? storedBooking.StartAt, DateTimeKind.Utc)
+                    .AddHours(7).ToString("HH:mm:ss dd/MM/yyyy");
+                var endVn = DateTime.SpecifyKind(storedBooking.EndAt, DateTimeKind.Utc)
+                    .AddHours(7).ToString("HH:mm dd/MM/yyyy");
+
+                await userAlertService.NotifyUserAsync(
+                    storedBooking.UserId,
+                    UserAlertCategory.BookingConfirm,
+                    "STORED_CONFIRM",
+                    $"Gửi tủ thành công – Ô tủ {locker.LockerCode} ({storedBooking.BookingCode})",
+                    $"Bạn đã gửi hành lý vào ô tủ {locker.LockerCode} (Cỡ {storedBooking.Size}) tại {stationName} thành công lúc {startVn} (GMT+7). Thời hạn trả tủ dự kiến: {endVn} (GMT+7). Hệ thống sẽ nhắc bạn trước khi hết hạn 15 phút.",
+                    $"Luggage Stored – Locker {locker.LockerCode} (#{storedBooking.BookingCode})",
+                    $"Your luggage was stored in locker {locker.LockerCode} (Size {storedBooking.Size}) at {stationName} at {startVn} (GMT+7). Rental ends at {endVn} (GMT+7).",
+                    bookingId: storedBooking.Id,
+                    deepLink: $"/booking-detail?bookingId={storedBooking.Id}",
+                    ct: ct);
+            }
+            else if (completedBooking != null)
+            {
+                var checkInVn = DateTime.SpecifyKind(completedBooking.CheckedInAt ?? completedBooking.StartAt, DateTimeKind.Utc)
+                    .AddHours(7).ToString("HH:mm:ss dd/MM/yyyy");
+                var checkOutVn = DateTime.SpecifyKind(completedBooking.CheckedOutAt ?? timestamp, DateTimeKind.Utc)
+                    .AddHours(7).ToString("HH:mm:ss dd/MM/yyyy");
+                var totalPaid = completedBooking.Payments
+                    .Where(p => p.Status == PaymentStatus.PAID && p.Kind != PaymentKind.REFUND)
+                    .Sum(p => p.Amount);
+                if (totalPaid <= 0) totalPaid = completedBooking.BaseAmount;
+
+                await userAlertService.NotifyUserAsync(
+                    completedBooking.UserId,
+                    UserAlertCategory.BookingConfirm,
+                    "COMPLETED",
+                    $"Trả tủ thành công – Ô tủ {locker.LockerCode} ({completedBooking.BookingCode})",
+                    $"Bạn đã lấy hành lý và trả ô tủ {locker.LockerCode} (Cỡ {completedBooking.Size}) tại {stationName} thành công lúc {checkOutVn} (GMT+7). Thời gian gửi: {checkInVn} → {checkOutVn}. Tổng chi phí: {totalPaid:N0} VNĐ. Cảm ơn bạn đã sử dụng SmartLocker!",
+                    $"Locker Returned – Locker {locker.LockerCode} (#{completedBooking.BookingCode})",
+                    $"You have successfully retrieved your luggage and returned locker {locker.LockerCode} at {stationName} at {checkOutVn} (GMT+7). Total paid: {totalPaid:N0} VND.",
+                    bookingId: completedBooking.Id,
+                    deepLink: $"/booking-detail?bookingId={completedBooking.Id}",
+                    ct: ct);
+            }
+        }
+
         // Notify Kiosk and Admin UI via SignalR
         try
         {
@@ -134,6 +192,10 @@ public sealed class DoorEventHandler(
                 locker.LockerCode,
                 message.DoorState,
                 message.OccurredAt);
+            if (transitionedBookingUserId != Guid.Empty)
+            {
+                await notificationService.NotifyUserNotificationsChangedAsync(transitionedBookingUserId, ct);
+            }
         }
         catch (Exception ex)
         {

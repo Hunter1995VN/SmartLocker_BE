@@ -14,12 +14,21 @@ public class AdminAbandonedPropertyService : IAdminAbandonedPropertyService
     private readonly ISmartLockerDbContext _db;
     private readonly IAuditLogService _auditLog;
     private readonly ILogger<AdminAbandonedPropertyService> _logger;
+    private readonly ILockerNotificationService? _notifications;
+    private readonly IUserAlertService? _alertService;
 
-    public AdminAbandonedPropertyService(ISmartLockerDbContext db, IAuditLogService auditLog, ILogger<AdminAbandonedPropertyService> logger)
+    public AdminAbandonedPropertyService(
+        ISmartLockerDbContext db,
+        IAuditLogService auditLog,
+        ILogger<AdminAbandonedPropertyService> logger,
+        ILockerNotificationService? notifications = null,
+        IUserAlertService? alertService = null)
     {
         _db = db;
         _auditLog = auditLog;
         _logger = logger;
+        _notifications = notifications;
+        _alertService = alertService;
     }
 
     public async Task<ApiResponse<List<AbandonedPropertyRecordDto>>> GetAbandonedPropertiesAsync(string? status)
@@ -175,6 +184,23 @@ public class AdminAbandonedPropertyService : IAdminAbandonedPropertyService
 
         _db.AbandonedPropertyRecords.Add(record);
         await _db.SaveChangesAsync();
+        if (_notifications != null)
+        {
+            try { await _notifications.NotifyOpsNotificationsChangedAsync(); } catch { }
+        }
+        if (_alertService != null)
+        {
+            await _alertService.NotifyUserAsync(
+                booking.UserId,
+                UserAlertCategory.OverduePenalty,
+                "ABANDON_NOTICE",
+                $"Niêm phong hành lý quá hạn 72h – Đơn {booking.BookingCode}",
+                $"Hành lý tại ngăn {locker.LockerCode} ({station.Name}) đã quá hạn {overdueHours}h và được lập biên bản niêm phong {record.RecordCode}. Vui lòng thanh toán phụ phí quá hạn và liên hệ hỗ trợ để nhận lại đồ.",
+                $"72h Unclaimed Luggage Sealed: #{booking.BookingCode}",
+                $"Your luggage in locker {locker.LockerCode} at {station.Name} exceeded {overdueHours}h overdue and was sealed under record {record.RecordCode}. Please settle your overdue balance and contact support to claim your items.",
+                bookingId: booking.Id,
+                deepLink: $"/booking-detail?bookingId={booking.Id}");
+        }
 
         _logger.LogInformation("📦 [ABANDONED PROPERTY] Staff {StaffName} lập biên bản 72h {RecordCode} cho tủ {LockerCode} tại trạm {StationName}",
             staff?.FullName, record.RecordCode, locker.LockerCode, station.Name);
@@ -215,6 +241,8 @@ public class AdminAbandonedPropertyService : IAdminAbandonedPropertyService
     {
         var record = await _db.AbandonedPropertyRecords
             .Include(a => a.Locker)
+            .Include(a => a.Station)
+            .Include(a => a.Booking)
             .FirstOrDefaultAsync(a => a.Id == recordId);
 
         if (record == null)
@@ -256,6 +284,26 @@ public class AdminAbandonedPropertyService : IAdminAbandonedPropertyService
 
         await _auditLog.LogAsync(adminApprovalId, admin.Email, "ADMIN", "APPROVE_ABANDONED_RECORD", "AbandonedPropertyRecord", record.Id.ToString(),
             $"Admin duyệt biên bản 4 mắt {record.RecordCode}. Hành động xử lý: {request.Action}. Ghi chú: {request.ApprovalNotes}");
+
+        if (_notifications != null)
+        {
+            try { await _notifications.NotifyOpsNotificationsChangedAsync(); } catch { }
+        }
+        if (_alertService != null && record.Booking != null)
+        {
+            var stationName = record.Station?.Name ?? "SmartLocker";
+            var lockerCode = record.Locker?.LockerCode ?? "—";
+            await _alertService.NotifyUserAsync(
+                record.Booking.UserId,
+                UserAlertCategory.OverduePenalty,
+                "ABANDON_NOTICE",
+                $"Cập nhật xử lý hành lý 72h – {record.RecordCode}",
+                $"Biên bản {record.RecordCode} (Đơn {record.Booking.BookingCode}, ngăn {lockerCode} tại {stationName}) đã được phê duyệt xử lý ({request.Action}). Vui lòng liên hệ bộ phận hỗ trợ SmartLocker để được hướng dẫn nhận lại tài sản.",
+                $"72h Luggage Handling Approved: {record.RecordCode}",
+                $"Record {record.RecordCode} (Booking #{record.Booking.BookingCode}, locker {lockerCode} at {stationName}) has been approved for handling ({request.Action}). Please contact SmartLocker Support for item retrieval instructions.",
+                bookingId: record.BookingId,
+                deepLink: $"/booking-detail?bookingId={record.BookingId}");
+        }
 
         return ApiResponse<bool>.SuccessResponse(true, $"Đã phê duyệt biên bản {record.RecordCode}. Hành động: {request.Action}");
     }

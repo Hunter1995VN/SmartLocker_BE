@@ -19,18 +19,22 @@ public class PaymentService : IPaymentService
     private readonly IOfflineTicketService _offlineTicketService;
     private readonly IAccessPinProtector _pinProtector;
     private readonly ILogger<PaymentService> _logger;
+    private readonly IUserAlertService? _alertService;
 
     public PaymentService(
         ISmartLockerDbContext context,
         IPaymentGatewayService paymentGateway,
         IOfflineTicketService offlineTicketService,
-        ILogger<PaymentService> logger, IAccessPinProtector pinProtector)
+        ILogger<PaymentService> logger,
+        IAccessPinProtector pinProtector,
+        IUserAlertService? alertService = null)
     {
         _context = context;
         _paymentGateway = paymentGateway;
         _offlineTicketService = offlineTicketService;
         _logger = logger;
         _pinProtector = pinProtector;
+        _alertService = alertService;
     }
 
     public async Task<ApiResponse<PaymentResultDto>> ProcessPayOSWebhookAsync(object webhookData)
@@ -234,11 +238,16 @@ public class PaymentService : IPaymentService
         payment.Gateway = "PAYOS";
         payment.WebhookReceivedAt = DateTime.UtcNow;
 
+        string? issuedPin = null;
+        DateTime? extendedNewEndAt = null;
+        DateTime? extendedOldEndAt = null;
+
         if (payment.Kind == PaymentKind.BASE)
         {
             payment.Booking.Status = BookingStatus.CONFIRMED;
 
             var randomCode = RandomNumberGenerator.GetInt32(0, 100000000).ToString("D8");
+            issuedPin = randomCode;
             var hashString = OnlineTicket.HashPin(randomCode);
 
             var offlineNonce = Guid.NewGuid().ToString("N");
@@ -274,7 +283,9 @@ public class PaymentService : IPaymentService
                     if (payload.TryGetProperty("NewEndAt", out var prop))
                     {
                         var newEndAt = prop.GetDateTime();
+                        extendedNewEndAt = newEndAt;
                         var oldEndAt = payment.Booking.EndAt;
+                        extendedOldEndAt = oldEndAt;
                         payment.Booking.EndAt = newEndAt;
                         payment.Booking.IsOverdue = false;
                         payment.Booking.OverdueSince = null;
@@ -337,5 +348,71 @@ public class PaymentService : IPaymentService
         }
 
         await _context.SaveChangesAsync();
+
+        if (payment.Kind == PaymentKind.BASE && _alertService != null)
+        {
+            var stationName = await _context.Stations.AsNoTracking()
+                .Where(s => s.Id == payment.Booking.StationId)
+                .Select(s => s.Name)
+                .FirstOrDefaultAsync() ?? "SmartLocker";
+
+            var pinDisplay = string.IsNullOrEmpty(issuedPin) ? "available in Booking Detail" : issuedPin;
+            await _alertService.NotifyUserAsync(
+                payment.Booking.UserId,
+                UserAlertCategory.BookingConfirm,
+                "BOOKING_CONFIRMED",
+                $"Đặt tủ {payment.Booking.BookingCode} thành công",
+                $"Đã xác nhận tủ cỡ {payment.Booking.Size} tại {stationName}. Mã PIN mở tủ: {pinDisplay}. Vui lòng check-in trong thời gian giữ chỗ.",
+                $"Booking Confirmed: #{payment.Booking.BookingCode}",
+                $"Your size {payment.Booking.Size} locker at {stationName} is confirmed. Access PIN: {pinDisplay}. Please check in within your 30-minute hold window.",
+                bookingId: payment.BookingId,
+                deepLink: $"/booking-detail?bookingId={payment.BookingId}");
+        }
+        else if (payment.Kind == PaymentKind.EXTENSION && extendedNewEndAt.HasValue && _alertService != null)
+        {
+            // UC-T07: gửi biên nhận gia hạn (chuông thông báo + email Gmail) đúng một lần cho giao dịch này
+            var station = await _context.Stations.AsNoTracking()
+                .Where(s => s.Id == payment.Booking.StationId)
+                .Select(s => new { s.Name, s.Address })
+                .FirstOrDefaultAsync();
+            var lockerCode = payment.Booking.LockerId == null ? null : await _context.Lockers.AsNoTracking()
+                .Where(l => l.Id == payment.Booking.LockerId)
+                .Select(l => l.LockerCode)
+                .FirstOrDefaultAsync();
+
+            await _alertService.SendExtensionReceiptAsync(new ExtensionReceipt(
+                UserId: payment.Booking.UserId,
+                BookingId: payment.BookingId,
+                PaymentId: payment.Id,
+                BookingCode: payment.Booking.BookingCode,
+                OrderCode: payment.OrderCode,
+                StationName: station?.Name ?? "SmartLocker",
+                StationAddress: station?.Address,
+                LockerCode: lockerCode,
+                Size: payment.Booking.Size.ToString(),
+                OldEndAtUtc: extendedOldEndAt ?? extendedNewEndAt.Value,
+                NewEndAtUtc: extendedNewEndAt.Value,
+                Amount: payment.Amount,
+                PaidAtUtc: payment.PaidAt ?? DateTime.UtcNow));
+        }
+        else if (payment.Kind == PaymentKind.OVERDUE && _alertService != null)
+        {
+            var stationName = await _context.Stations.AsNoTracking()
+                .Where(s => s.Id == payment.Booking.StationId)
+                .Select(s => s.Name)
+                .FirstOrDefaultAsync() ?? "SmartLocker";
+            var vnDeadline = payment.Booking.EndAt.AddHours(7).ToString("HH:mm dd/MM/yyyy");
+
+            await _alertService.NotifyUserAsync(
+                payment.Booking.UserId,
+                UserAlertCategory.OverduePenalty,
+                "OVERDUE_SETTLED",
+                $"Đã thanh toán phụ phí quá hạn đơn {payment.Booking.BookingCode}",
+                $"Phụ phí quá hạn tại {stationName} đã được thanh toán. Vui lòng đến nhận hành lý trước {vnDeadline}.",
+                $"Overdue Surcharge Settled: #{payment.Booking.BookingCode}",
+                $"Your overdue surcharge at {stationName} has been settled. Please pick up your luggage before {vnDeadline} (GMT+7).",
+                bookingId: payment.BookingId,
+                deepLink: $"/booking-detail?bookingId={payment.BookingId}");
+        }
     }
 }

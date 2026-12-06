@@ -130,6 +130,19 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secretKey)),
             ClockSkew = TimeSpan.FromSeconds(30)
         };
+        options.Events = new JwtBearerEvents
+        {
+            OnMessageReceived = context =>
+            {
+                var accessToken = context.Request.Query["access_token"];
+                var path = context.HttpContext.Request.Path;
+                if (!string.IsNullOrEmpty(accessToken) && path.StartsWithSegments("/hubs/locker"))
+                {
+                    context.Token = accessToken;
+                }
+                return Task.CompletedTask;
+            }
+        };
     });
 
 builder.Services.AddAuthorization(options =>
@@ -143,6 +156,9 @@ builder.Services.AddScoped<IPricingService, PricingService>();
 builder.Services.AddScoped<IPaymentGatewayService, PayOSService>();
 builder.Services.AddScoped<IBookingService, BookingService>();
 builder.Services.AddScoped<IAdminRefundService, AdminRefundService>();
+builder.Services.AddScoped<ICustomerRefundService, CustomerRefundService>();
+builder.Services.AddScoped<ILostItemWorkflowService, LostItemWorkflowService>();
+builder.Services.AddScoped<IKioskTempOpenService, KioskTempOpenService>();
 builder.Services.AddScoped<IPaymentService, PaymentService>();
 
 // === Background Jobs (Nhiệm) ===
@@ -151,6 +167,7 @@ if (builder.Configuration.GetValue("BackgroundJobs:Enabled", true))
     builder.Services.AddHostedService<BookingExpirationJob>();
     builder.Services.AddHostedService<NoShowJob>();
     builder.Services.AddHostedService<OverdueCheckJob>();
+    builder.Services.AddHostedService<LostItemReturnJob>();
 }
 
 // === SignalR & Realtime Locker Notifications ===
