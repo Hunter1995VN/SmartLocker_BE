@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using Application.DTOs.Booking;
 using Application.DTOs.Common;
 using Application.DTOs.Payment;
+using Application.DTOs.Refund;
 using Application.Interfaces;
 using Domain.Entities;
 using Domain.Enums;
@@ -599,8 +600,18 @@ public class BookingService : IBookingService
             refundAmount = Math.Round(paidAmount * refundRate, 0);
         }
 
+        // Tài khoản nhận tiền hoàn: nếu khách có nhập thì phải hợp lệ (báo lỗi trước khi hủy, không hủy dở dang).
+        // Không nhập thì vẫn hủy được, phiếu hoàn tiền chờ khách bổ sung tài khoản.
+        SavedRefundAccountDto? refundAccount = null;
+        if (refundAmount > 0 && RefundCaseStore.HasAnyValue(request?.RefundDestination))
+        {
+            var (accountOk, accountError, account) = RefundCaseStore.Validate(request!.RefundDestination);
+            if (!accountOk) return ApiResponse<BookingDto>.ErrorResponse(accountError!);
+            refundAccount = account;
+        }
+
         booking.Status = BookingStatus.CANCELLED;
-        booking.CancellationReason = request.Reason;
+        booking.CancellationReason = request?.Reason;
         booking.CancelPolicyRate = refundRate;
         booking.UpdatedAt = now;
 
@@ -623,8 +634,10 @@ public class BookingService : IBookingService
 
         if (refundAmount > 0)
         {
+            var refundPaymentId = Guid.NewGuid();
             _context.Payments.Add(new Payment
             {
+                Id = refundPaymentId,
                 BookingId = booking.Id,
                 Kind = PaymentKind.REFUND,
                 Status = PaymentStatus.PENDING,
@@ -633,6 +646,20 @@ public class BookingService : IBookingService
                 CreatedAt = now,
                 Gateway = "PAYOS"
             });
+
+            RefundCaseStore.Append(_context, new RefundCaseRecord
+            {
+                PaymentId = refundPaymentId,
+                BookingId = booking.Id,
+                UserId = userId,
+                Stage = refundAccount != null ? RefundStages.AwaitingApproval : RefundStages.AwaitingInfo,
+                BankBin = refundAccount?.BankBin,
+                BankName = refundAccount?.BankName,
+                AccountNumber = refundAccount?.AccountNumber,
+                AccountHolder = refundAccount?.AccountHolder
+            }, userId, "TRAVELER");
+            if (refundAccount != null && request!.RefundDestination!.SaveForNextTime)
+                RefundCaseStore.AppendSavedAccount(_context, userId, refundAccount);
         }
 
         var pendingPayments = await _context.Payments
