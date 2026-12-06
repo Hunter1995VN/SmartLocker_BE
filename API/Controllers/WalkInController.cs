@@ -1,3 +1,4 @@
+using System.Net.Mail;
 using System.Security.Cryptography;
 using Application.DTOs.Booking;
 using Application.Interfaces;
@@ -13,27 +14,56 @@ namespace API.Controllers;
 [ApiController, Route("api/kiosk/walk-in")]
 public class WalkInController(ISmartLockerDbContext db, IBookingService bookings) : ControllerBase
 {
-    public record CreateRequest(Guid StationId, string Size, int Hours, string Phone);
+    public record CreateRequest(Guid StationId, string Size, int Hours, string? Email = null, string? Phone = null);
     public record SessionRequest(string Secret);
     public record CancelRequest(string Secret, string? Reason);
+
+    private static bool TryNormalizeEmail(string? raw, out string email)
+    {
+        email = string.Empty;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        var trimmed = raw.Trim();
+        if (trimmed.Length is < 5 or > 254 || !trimmed.Contains('@') || !trimmed.Contains('.'))
+            return false;
+        if (trimmed.EndsWith("@guest.invalid", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!MailAddress.TryCreate(trimmed, out var parsed) || !string.Equals(parsed.Address, trimmed, StringComparison.OrdinalIgnoreCase))
+            return false;
+        email = trimmed;
+        return true;
+    }
 
     [HttpPost]
     public async Task<IActionResult> Create(CreateRequest request)
     {
+        var rawContact = !string.IsNullOrWhiteSpace(request.Email) ? request.Email : request.Phone;
         if (request.StationId == Guid.Empty || request.Size is not ("S" or "M" or "L") || request.Hours is < 1 or > 72
-            || !SupportInput.IsContact(request.Phone) || request.Phone.Contains('@'))
-            return BadRequest(new { message = "Chọn kích cỡ, 1–72 giờ và số điện thoại liên hệ hợp lệ." });
+            || !TryNormalizeEmail(rawContact, out var contactEmail))
+            return BadRequest(new { message = "Chọn kích cỡ, 1–72 giờ và địa chỉ email hợp lệ để nhận mã PIN mở tủ." });
         if (!await db.Stations.AnyAsync(s => s.Id == request.StationId && s.Status == StationStatus.ACTIVE))
             return BadRequest(new { message = "Trạm không tồn tại hoặc hiện không hoạt động." });
         var size = Enum.Parse<LockerSize>(request.Size);
         if (!await LockerAvailability.ReadyLockers(db, request.StationId, DateTime.UtcNow).AnyAsync(l => l.Size == size))
             return BadRequest(new { message = "Chưa có ô tủ phù hợp với thiết bị đang kết nối. Vui lòng liên hệ nhân viên trước khi thanh toán." });
-        // A guest is a distinct principal. Never attach an unverified phone to an existing customer.
+        // A guest is a distinct principal. Keep synthetic unique email on Users to avoid unique-index collisions,
+        // and store the verified delivery email in AuditLogs for UserAlertService.
         var guestId = Guid.NewGuid();
         var guest = new User { Id = guestId, FullName = "Khách tại kiosk", Email = guestId.ToString("N") + "@guest.invalid",
             Phone = "G" + guestId.ToString("N")[..18], PasswordHash = BCrypt.Net.BCrypt.HashPassword(Convert.ToHexString(RandomNumberGenerator.GetBytes(32))),
             Role = UserRole.TRAVELER, Status = UserStatus.ACTIVE };
-        db.Users.Add(guest); await db.SaveChangesAsync();
+        db.Users.Add(guest);
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserId = guestId,
+            UserEmail = contactEmail,
+            UserRole = "TRAVELER",
+            Action = "WALKIN_CONTACT_EMAIL",
+            TargetEntity = "User",
+            TargetId = guestId.ToString(),
+            Details = $"Walk-in delivery email for station {request.StationId}",
+            CreatedAt = DateTime.UtcNow
+        });
+        await db.SaveChangesAsync();
         var start = DateTime.UtcNow;
         var result = await bookings.CreateBookingAsync(guestId, new CreateBookingRequest {
             StationId = request.StationId, Size = request.Size, StartAt = start, EndAt = start.AddHours(request.Hours),
@@ -42,12 +72,16 @@ public class WalkInController(ISmartLockerDbContext db, IBookingService bookings
         {
             // Compensate only the newly-created guest if the booking transaction rolled back.
             if (db.Database.IsRelational())
+            {
+                await db.AuditLogs.Where(a => a.UserId == guestId && a.Action == "WALKIN_CONTACT_EMAIL").ExecuteDeleteAsync();
                 await db.Users.Where(u => u.Id == guestId && !db.Bookings.Any(b => b.UserId == guestId)).ExecuteDeleteAsync();
+            }
             return BadRequest(new { message = result.Message });
         }
         var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var storedContact = contactEmail.Length > 30 ? contactEmail[..30] : contactEmail;
         var session = new WalkInSession { Id = Guid.NewGuid(), BookingId = result.Data.BookingId,
-            SecretHash = OnlineTicket.HashPin(secret), ContactPhone = request.Phone, ExpiresAt = start.AddMinutes(45) };
+            SecretHash = OnlineTicket.HashPin(secret), ContactPhone = storedContact, ExpiresAt = start.AddMinutes(45) };
         db.WalkInSessions.Add(session); await db.SaveChangesAsync();
         Response.Headers.CacheControl = "no-store";
         return Ok(new { session.Id, secret, session.ExpiresAt, payment = result.Data });
