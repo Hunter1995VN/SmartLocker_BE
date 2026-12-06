@@ -10,9 +10,12 @@ namespace API.Controllers.Admin;
 
 [ApiController, Authorize(Roles = "ADMIN,STAFF"), Route("api/admin/traveler-support")]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
-public class TravelerSupportAdminController(ISmartLockerDbContext db, ILostItemEmailNotifier? lostItemEmailNotifier = null) : ControllerBase
+public class TravelerSupportAdminController(
+    ISmartLockerDbContext db,
+    ILostItemEmailNotifier? lostItemEmailNotifier = null,
+    ILockerNotificationService? lockerNotifications = null) : ControllerBase
 {
-    private sealed record ResolveOutcome(string Status, LostItemEmailPayload? EmailPayload);
+    private sealed record ResolveOutcome(string Status, Guid OwnerUserId, LostItemEmailPayload? EmailPayload);
     [HttpGet("lost-items")]
     public async Task<IActionResult> LostItems() => Ok(await db.LostItemReports.OrderByDescending(x => x.CreatedAt).Take(100)
         .Select(x => new
@@ -50,6 +53,11 @@ public class TravelerSupportAdminController(ISmartLockerDbContext db, ILostItemE
         {
             try { await lostItemEmailNotifier.SendReportResolvedAsync(resolved.EmailPayload, HttpContext?.RequestAborted ?? default); } catch { }
         }
+        if (lockerNotifications != null && resolved.OwnerUserId != Guid.Empty)
+        {
+            try { await lockerNotifications.NotifyUserNotificationsChangedAsync(resolved.OwnerUserId, HttpContext?.RequestAborted ?? default); } catch { }
+            try { await lockerNotifications.NotifyOpsNotificationsChangedAsync(HttpContext?.RequestAborted ?? default); } catch { }
+        }
 
         return Ok(new { resolved.Status });
     }
@@ -62,7 +70,7 @@ public class TravelerSupportAdminController(ISmartLockerDbContext db, ILostItemE
         var report = await db.LostItemReports.Include(x => x.Booking).ThenInclude(b => b.Locker).FirstOrDefaultAsync(x => x.Id == id);
         if (report == null) return NotFound();
         var trimmedResponse = request.Response.Trim();
-        if (report.Status == request.Status && report.StaffResponse == trimmedResponse) return Ok(new ResolveOutcome(report.Status, null));
+        if (report.Status == request.Status && report.StaffResponse == trimmedResponse) return Ok(new ResolveOutcome(report.Status, Guid.Empty, null));
         if (report.Status == "RETURNED") return Conflict(new { message = "Yêu cầu đã hoàn tất bàn giao đồ cho khách." });
         if (request.Status == "RETURNED" && report.Status != "FOUND") return Conflict(new { message = "Cần xác nhận đã tìm thấy trước khi bàn giao đồ." });
         report.Status = request.Status; report.StaffResponse = trimmedResponse;
@@ -72,8 +80,18 @@ public class TravelerSupportAdminController(ISmartLockerDbContext db, ILostItemE
             && !await db.Bookings.AnyAsync(b => b.Id != report.BookingId && b.LockerId == locker.Id
                 && (b.Status == BookingStatus.PENDING_PAYMENT || b.Status == BookingStatus.CONFIRMED || b.Status == BookingStatus.STORED)))
         { locker.BusinessStatus = LockerBusinessStatus.AVAILABLE; locker.Notes = null; }
-        db.Notifications.Add(new Notification { Id = Guid.NewGuid(), UserId = report.Booking.UserId, BookingId = report.BookingId,
-            Title = "Phản hồi yêu cầu tìm đồ", Body = request.Status + ": " + trimmedResponse, CreatedAt = DateTime.UtcNow });
+        db.Notifications.Add(new Notification
+        {
+            Id = Guid.NewGuid(),
+            UserId = report.Booking.UserId,
+            BookingId = report.BookingId,
+            Channel = "PUSH",
+            NotificationType = "LOST_ITEM_RESOLVED",
+            Title = "Phản hồi yêu cầu tìm đồ",
+            Body = request.Status + ": " + trimmedResponse,
+            DeepLink = $"/booking-detail?bookingId={report.BookingId}",
+            CreatedAt = DateTime.UtcNow
+        });
         var incidentCode = "LF-" + report.Id.ToString("N")[..20];
         var incident = await db.SecurityIncidents.FirstOrDefaultAsync(x => x.BookingId == report.BookingId && x.IncidentCode == incidentCode);
         if (incident != null)
@@ -112,7 +130,7 @@ public class TravelerSupportAdminController(ISmartLockerDbContext db, ILostItemE
                 OccurredAtUtc: DateTime.UtcNow);
         }
 
-        return Ok(new ResolveOutcome(report.Status, emailPayload));
+        return Ok(new ResolveOutcome(report.Status, report.Booking.UserId, emailPayload));
     }
     [HttpGet("ratings")]
     public async Task<IActionResult> Ratings() => Ok(await db.StationReviews
