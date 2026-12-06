@@ -67,11 +67,11 @@ public class EmailOtpSender : IOtpSender
             var email = new MimeMessage();
             email.From.Add(new MailboxAddress(fromName, fromEmail));
             email.To.Add(MailboxAddress.Parse(destination));
-            email.Subject = "[SmartLocker] Mã xác thực OTP của bạn";
+            email.Subject = "[SmartLocker] Your OTP Verification Code";
 
             var bodyBuilder = new BodyBuilder
             {
-                TextBody = $"Mã xác thực OTP của bạn là: {code}. Mã có hiệu lực trong 5 phút.",
+                TextBody = $"Your SmartLocker OTP verification code is: {code}. This code is valid for 5 minutes. Do not share it with anyone.",
                 HtmlBody = BuildHtmlTemplate(code)
             };
             EmailBrandHelper.AttachLogo(bodyBuilder);
@@ -106,12 +106,12 @@ public class EmailOtpSender : IOtpSender
             <div style='background: linear-gradient(135deg, #2563eb, #004ac6); padding: 32px; text-align: center; border-radius: 16px 16px 0 0;'>
                 {EmailBrandHelper.LogoImgHtml}
                 <h1 style='color: white; margin: 0;'>SmartLocker</h1>
-                <p style='color: rgba(255,255,255,0.85); margin: 8px 0 0;'>Mã xác thực OTP</p>
+                <p style='color: rgba(255,255,255,0.85); margin: 8px 0 0;'>OTP Verification Code</p>
             </div>
             <div style='padding: 32px; background: #f8f9ff; border-radius: 0 0 16px 16px; text-align: center;'>
-                <p style='color: #0b1c30;'>Mã OTP của bạn là:</p>
+                <p style='color: #0b1c30;'>Your OTP code is:</p>
                 <div style='font-size: 36px; font-weight: bold; letter-spacing: 8px; color: #004ac6; margin: 16px 0; padding: 16px; background: white; border-radius: 8px; border: 2px dashed #2563eb;'>{code}</div>
-                <p style='color: #434655; font-size: 14px;'>Mã có hiệu lực trong <strong>5 phút</strong>. Không chia sẻ mã này với bất kỳ ai.</p>
+                <p style='color: #434655; font-size: 14px;'>This code is valid for <strong>5 minutes</strong>. Do not share this code with anyone.</p>
             </div>
         </body></html>";
     }
