@@ -367,8 +367,20 @@ public class AdminNotificationsTests : IDisposable
         var opsNotifMock = new Mock<ILockerNotificationService>();
         var refundSvc = new AdminRefundService(db, NullLogger<AdminRefundService>.Instance, alertMock.Object, opsNotifMock.Object);
 
+        // Khách khai báo tài khoản nhận tiền, admin duyệt (chưa phải đã hoàn tiền), rồi xác nhận đã chuyển khoản.
+        var customerSvc = new CustomerRefundService(db, NullLogger<CustomerRefundService>.Instance);
+        Assert.True((await customerSvc.SubmitDestinationAsync(traveler.Id, booking.Id, new Application.DTOs.Refund.RefundDestinationInput
+        {
+            BankBin = "970436", BankName = "Vietcombank", AccountNumber = "0011223344", AccountHolder = "TRAVELER ONE"
+        })).Success);
+
         var res = await refundSvc.ApproveRefundAsync(refundPayment.Id, admin.Id, new Application.DTOs.Admin.ProcessRefundRequest { Note = "Approved" });
         Assert.True(res.Success);
+        Assert.Equal(PaymentStatus.PENDING, refundPayment.Status);
+
+        var transferred = await refundSvc.ConfirmTransferAsync(refundPayment.Id, admin.Id,
+            new Application.DTOs.Refund.ConfirmRefundTransferRequest { TransferReference = "FT26340999" });
+        Assert.True(transferred.Success);
         Assert.Equal(PaymentStatus.PAID, refundPayment.Status);
 
         alertMock.Verify(a => a.NotifyUserAsync(
@@ -378,12 +390,13 @@ public class AdminNotificationsTests : IDisposable
             It.Is<string>(t => t.Contains("BK-REF-001")),
             It.IsAny<string>(),
             It.Is<string>(t => t.Contains("BK-REF-001")),
-            It.Is<string>(b => b.Contains("45,000") && b.Contains("REF-ABC123456789")),
+            It.Is<string>(b => b.Contains("45,000") && b.Contains("REF-ABC123456789") && b.Contains("FT26340999")),
             booking.Id,
             $"/booking-detail?bookingId={booking.Id}",
             It.IsAny<CancellationToken>()), Times.Once);
 
-        opsNotifMock.Verify(n => n.NotifyOpsNotificationsChangedAsync(It.IsAny<CancellationToken>()), Times.Once);
+        // Duyệt và xác nhận chuyển khoản đều làm mới chuông thông báo của bộ phận vận hành.
+        opsNotifMock.Verify(n => n.NotifyOpsNotificationsChangedAsync(It.IsAny<CancellationToken>()), Times.Exactly(2));
     }
 
     [Fact]
