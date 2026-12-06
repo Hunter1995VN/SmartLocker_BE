@@ -448,6 +448,7 @@ public class KioskService : IKioskService
             CreatedAt = DateTime.UtcNow
         });
         await _context.SaveChangesAsync();
+        try { await _notificationService.NotifyOpsNotificationsChangedAsync(); } catch { }
         return ApiResponse<bool>.SuccessResponse(true, "Đã gửi ảnh. Vui lòng chờ nhân viên xác nhận.");
     }
 

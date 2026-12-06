@@ -43,8 +43,10 @@ public class WalkInController(ISmartLockerDbContext db, IBookingService bookings
         if (!await db.Stations.AnyAsync(s => s.Id == request.StationId && s.Status == StationStatus.ACTIVE))
             return BadRequest(new { message = "Trạm không tồn tại hoặc hiện không hoạt động." });
         var size = Enum.Parse<LockerSize>(request.Size);
-        if (!await LockerAvailability.ReadyLockers(db, request.StationId, DateTime.UtcNow).AnyAsync(l => l.Size == size))
-            return BadRequest(new { message = "Chưa có ô tủ phù hợp với thiết bị đang kết nối. Vui lòng liên hệ nhân viên trước khi thanh toán." });
+        var start = DateTime.UtcNow;
+        var end = start.AddHours(request.Hours);
+        if (await LockerAvailability.CountAsync(db, request.StationId, size, start, end, start) <= 0)
+            return BadRequest(new { message = "Chưa có ô tủ phù hợp hoặc toàn bộ ô cỡ này đã được đặt trước. Vui lòng chọn cỡ khác hoặc liên hệ nhân viên." });
         // A guest is a distinct principal. Keep synthetic unique email on Users to avoid unique-index collisions,
         // and store the verified delivery email in AuditLogs for UserAlertService.
         var guestId = Guid.NewGuid();
@@ -64,9 +66,8 @@ public class WalkInController(ISmartLockerDbContext db, IBookingService bookings
             CreatedAt = DateTime.UtcNow
         });
         await db.SaveChangesAsync();
-        var start = DateTime.UtcNow;
         var result = await bookings.CreateBookingAsync(guestId, new CreateBookingRequest {
-            StationId = request.StationId, Size = request.Size, StartAt = start, EndAt = start.AddHours(request.Hours),
+            StationId = request.StationId, Size = request.Size, StartAt = start, EndAt = end,
              });
         if (!result.Success || result.Data == null)
         {
@@ -82,7 +83,26 @@ public class WalkInController(ISmartLockerDbContext db, IBookingService bookings
         var storedContact = contactEmail.Length > 30 ? contactEmail[..30] : contactEmail;
         var session = new WalkInSession { Id = Guid.NewGuid(), BookingId = result.Data.BookingId,
             SecretHash = OnlineTicket.HashPin(secret), ContactPhone = storedContact, ExpiresAt = start.AddMinutes(45) };
-        db.WalkInSessions.Add(session); await db.SaveChangesAsync();
+        try
+        {
+            db.WalkInSessions.Add(session);
+            await db.SaveChangesAsync();
+        }
+        catch (Exception ex)
+        {
+            // Compensate the just-committed booking so a failed WalkInSession never locks a compartment for 15 minutes.
+            try
+            {
+                await bookings.CancelBookingAsync(guestId, result.Data.BookingId,
+                    new CancelBookingRequest { Reason = "Rollback tự động do lỗi khởi tạo phiên Walk-in" });
+            }
+            catch { /* Best-effort release; background expiry job handles any remaining hold. */ }
+            return StatusCode(500, new
+            {
+                message = "Không thể khởi tạo phiên thanh toán tại Kiosk. Đơn giữ chỗ đã được hủy tự động, vui lòng thử lại.",
+                errors = new[] { ex.InnerException?.Message ?? ex.Message }
+            });
+        }
         Response.Headers.CacheControl = "no-store";
         return Ok(new { session.Id, secret, session.ExpiresAt, payment = result.Data });
     }

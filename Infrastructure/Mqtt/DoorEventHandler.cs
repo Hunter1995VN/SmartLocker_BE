@@ -79,7 +79,7 @@ public sealed class DoorEventHandler(
 
         Booking? storedBooking = null;
         Booking? completedBooking = null;
-
+        var transitionedBookingUserId = default(Guid);
         if (activeBooking != null)
         {
             if (message.DoorState == "CLOSED" && previousDoorState == "OPEN")
@@ -102,6 +102,7 @@ public sealed class DoorEventHandler(
                         activeBooking.UpdatedAt = DateTime.UtcNow;
                         locker.BusinessStatus = LockerBusinessStatus.OCCUPIED;
                         storedBooking = activeBooking;
+                        transitionedBookingUserId = activeBooking.UserId;
                         logger.LogInformation("Booking {BookingCode} transitioned to STORED upon door close.", activeBooking.BookingCode);
                     }
                 }
@@ -115,6 +116,7 @@ public sealed class DoorEventHandler(
                     // Keep the short-lived session for read-only completion polling after SignalR loss.
                     locker.BusinessStatus = LockerBusinessStatus.AVAILABLE;
                     completedBooking = activeBooking;
+                    transitionedBookingUserId = activeBooking.UserId;
                     if (activeBooking.AccessCredential is { } credential)
                     {
                         credential.IsActive = false;
@@ -190,6 +192,10 @@ public sealed class DoorEventHandler(
                 locker.LockerCode,
                 message.DoorState,
                 message.OccurredAt);
+            if (transitionedBookingUserId != Guid.Empty)
+            {
+                await notificationService.NotifyUserNotificationsChangedAsync(transitionedBookingUserId, ct);
+            }
         }
         catch (Exception ex)
         {

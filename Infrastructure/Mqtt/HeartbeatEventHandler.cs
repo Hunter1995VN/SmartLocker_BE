@@ -83,6 +83,8 @@ public sealed class HeartbeatEventHandler(ISmartLockerDbContext db, ILockerNotif
         await db.SaveChangesAsync(ct);
         if (changed || snapshotsChanged || locationChanged)
             await notifications.NotifyStationStatusChangedAsync(device.StationId, "ONLINE", new DateTimeOffset(now));
+        if (changed)
+            await notifications.NotifyOpsNotificationsChangedAsync(ct);
     }
 
     /// <summary>Upper-case colon-separated MAC, or null when the value is not a valid BSSID.</summary>

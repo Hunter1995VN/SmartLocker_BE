@@ -2,12 +2,17 @@ using System.Security.Claims;
 using System.Text.Json;
 using API.Controllers;
 using Application.DTOs.Common;
+using Application.Interfaces;
 using Domain.Entities;
 using Domain.Enums;
 using Infrastructure.Data;
+using Infrastructure.Services;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Moq;
 using Xunit;
 
 namespace Hung.UseCases.Tests;
@@ -19,7 +24,7 @@ public class AdminNotificationsTests : IDisposable
 
     public void Dispose() => db.Dispose();
 
-    private NotificationsController ControllerFor(User user)
+    private NotificationsController ControllerFor(User user, ILockerNotificationService? notifications = null)
     {
         var claims = new[]
         {
@@ -27,7 +32,7 @@ public class AdminNotificationsTests : IDisposable
             new Claim(ClaimTypes.Email, user.Email),
             new Claim(ClaimTypes.Role, user.Role.ToString()),
         };
-        return new NotificationsController(db)
+        return new NotificationsController(db, notifications)
         {
             ControllerContext = new()
             {
@@ -225,5 +230,211 @@ public class AdminNotificationsTests : IDisposable
         var item = Assert.Single(feed.Items);
         Assert.Equal("ADMIN_SYSTEM", item.NotificationType);
         Assert.Equal("Operations Notification Center is active", item.Title);
+    }
+
+    [Fact]
+    public async Task StaffReceivesAssignedMaintenanceAndOverdueDebtAlerts_WhileFilteringOtherStaffTickets()
+    {
+        var (_, staff, traveler) = SeedOperationalEvents();
+        var otherStaff = new User { Id = Guid.NewGuid(), FullName = "Staff Other", Email = "other@sl.vn", Phone = "0900000010", Role = UserRole.STAFF, Status = UserStatus.ACTIVE };
+        traveler.OverdueDebt = 85000m;
+        traveler.UpdatedAt = DateTime.UtcNow;
+
+        var stationId = await db.Stations.Select(s => s.Id).FirstAsync();
+        var myTicket = new MaintenanceTicket
+        {
+            Id = Guid.NewGuid(),
+            TicketCode = "MT-101",
+            StationId = stationId,
+            ReportedByUserId = staff.Id,
+            AssignedStaffId = staff.Id,
+            IssueDescription = "Thay khóa điện tử ngăn S-05",
+            Status = MaintenanceStatus.ASSIGNED,
+            Priority = "HIGH",
+            CreatedAt = DateTime.UtcNow,
+        };
+        var othersTicket = new MaintenanceTicket
+        {
+            Id = Guid.NewGuid(),
+            TicketCode = "MT-102",
+            StationId = stationId,
+            ReportedByUserId = staff.Id,
+            AssignedStaffId = otherStaff.Id,
+            IssueDescription = "Ticket của nhân viên khác",
+            Status = MaintenanceStatus.ASSIGNED,
+            Priority = "LOW",
+            CreatedAt = DateTime.UtcNow,
+        };
+
+        db.AddRange(otherStaff, myTicket, othersTicket);
+        db.SaveChanges();
+
+        var feed = FeedOf(await ControllerFor(staff).GetNotifications());
+        var maintenanceItems = feed.Items.Where(i => i.NotificationType == "ADMIN_MAINTENANCE").ToList();
+        Assert.Single(maintenanceItems);
+        Assert.Contains("MT-101", maintenanceItems[0].Title);
+        Assert.Contains("được giao", maintenanceItems[0].Title);
+
+        Assert.Contains(feed.Items, i => i.NotificationType == "ADMIN_OVERDUE_DEBT" && i.Title.Contains("Traveler One"));
+    }
+
+    [Fact]
+    public async Task MarkReadAndUserAlert_PushRealtimeSignalRNotifications()
+    {
+        var (_, staff, traveler) = SeedOperationalEvents();
+        var mockNotif = new Mock<ILockerNotificationService>();
+        var ctrl = ControllerFor(staff, mockNotif.Object);
+
+        var feed = FeedOf(await ctrl.GetNotifications());
+        Assert.True(feed.UnreadCount > 1);
+
+        Assert.IsType<OkObjectResult>(await ctrl.MarkAsRead(feed.Items[0].Id));
+        mockNotif.Verify(n => n.NotifyUserNotificationsChangedAsync(staff.Id, It.IsAny<CancellationToken>()), Times.Once);
+
+        Assert.IsType<OkObjectResult>(await ctrl.MarkAllAsRead());
+        mockNotif.Verify(n => n.NotifyUserNotificationsChangedAsync(staff.Id, It.IsAny<CancellationToken>()), Times.Exactly(2));
+
+        var afterAll = FeedOf(await ctrl.GetNotifications());
+        Assert.Equal(0, afterAll.UnreadCount);
+
+        var smtpMock = new Mock<IOptionsSnapshot<SmtpSettings>>();
+        smtpMock.Setup(s => s.Value).Returns(new SmtpSettings());
+        var alertSvc = new UserAlertService(db, smtpMock.Object, NullLogger<UserAlertService>.Instance, mockNotif.Object);
+        await alertSvc.NotifyUserAsync(
+            traveler.Id,
+            UserAlertCategory.BookingConfirm,
+            "BOOKING_CONFIRMED",
+            "Đặt tủ thành công",
+            "Vé QR sẵn sàng",
+            "Booking confirmed",
+            "QR ready");
+
+        mockNotif.Verify(n => n.NotifyUserNotificationsChangedAsync(traveler.Id, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public void LegacyIoTIncidentNotificationWithoutAdminDeepLink_ResolvesAsDeviceOffline()
+    {
+        var n = new Notification
+        {
+            Id = Guid.NewGuid(),
+            NotificationType = "INCIDENT_ALERT",
+            Title = "Thiết bị IoT SIM-MQTT-001 mất kết nối",
+            DeepLink = null
+        };
+        Assert.Equal("ADMIN_DEVICE_OFFLINE", AdminNotificationSyncService.ResolveDisplayType(n));
+    }
+
+    [Fact]
+    public async Task PendingCancellationRefund_AppearsInAdminFeedAndApprovingNotifiesTraveler()
+    {
+        var (admin, _, traveler) = SeedOperationalEvents();
+        var station = new Station { Id = Guid.NewGuid(), Name = "Dragon Bridge Station", Address = "Da Nang", Status = StationStatus.ACTIVE };
+        var locker = new Locker { Id = Guid.NewGuid(), StationId = station.Id, LockerCode = "C-01", Size = LockerSize.M };
+        var booking = new Booking
+        {
+            Id = Guid.NewGuid(),
+            BookingCode = "BK-REF-001",
+            UserId = traveler.Id,
+            StationId = station.Id,
+            LockerId = locker.Id,
+            Size = LockerSize.M,
+            Status = BookingStatus.CANCELLED,
+            BaseAmount = 45000m,
+            CancellationReason = "Change of plans",
+            CancelPolicyRate = 1.00m
+        };
+        var refundPayment = new Payment
+        {
+            Id = Guid.NewGuid(),
+            BookingId = booking.Id,
+            Kind = PaymentKind.REFUND,
+            Status = PaymentStatus.PENDING,
+            Amount = 45000m,
+            OrderCode = "REF-ABC123456789",
+            Gateway = "PAYOS",
+            CreatedAt = DateTime.UtcNow
+        };
+        db.AddRange(station, locker, booking, refundPayment);
+        await db.SaveChangesAsync();
+
+        var feed = FeedOf(await ControllerFor(admin).GetNotifications());
+        var item = Assert.Single(feed.Items, i => i.NotificationType == "ADMIN_REFUND_REQUEST");
+        Assert.Contains("BK-REF-001", item.Title);
+        Assert.Equal($"/admin?menu=refund-requests&ref={refundPayment.Id}", item.DeepLink);
+
+        var alertMock = new Mock<IUserAlertService>();
+        var opsNotifMock = new Mock<ILockerNotificationService>();
+        var refundSvc = new AdminRefundService(db, NullLogger<AdminRefundService>.Instance, alertMock.Object, opsNotifMock.Object);
+
+        var res = await refundSvc.ApproveRefundAsync(refundPayment.Id, admin.Id, new Application.DTOs.Admin.ProcessRefundRequest { Note = "Approved" });
+        Assert.True(res.Success);
+        Assert.Equal(PaymentStatus.PAID, refundPayment.Status);
+
+        alertMock.Verify(a => a.NotifyUserAsync(
+            traveler.Id,
+            UserAlertCategory.RefundUpdate,
+            "REFUND_APPROVED",
+            It.Is<string>(t => t.Contains("BK-REF-001")),
+            It.IsAny<string>(),
+            It.Is<string>(t => t.Contains("BK-REF-001")),
+            It.Is<string>(b => b.Contains("45,000") && b.Contains("REF-ABC123456789")),
+            booking.Id,
+            $"/booking-detail?bookingId={booking.Id}",
+            It.IsAny<CancellationToken>()), Times.Once);
+
+        opsNotifMock.Verify(n => n.NotifyOpsNotificationsChangedAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task RejectingCancellationRefund_NotifiesTravelerWithOperatorNote()
+    {
+        var (admin, _, traveler) = SeedOperationalEvents();
+        var station = new Station { Id = Guid.NewGuid(), Name = "Airport T1", Address = "Da Nang", Status = StationStatus.ACTIVE };
+        var booking = new Booking
+        {
+            Id = Guid.NewGuid(),
+            BookingCode = "BK-REF-002",
+            UserId = traveler.Id,
+            StationId = station.Id,
+            Size = LockerSize.S,
+            Status = BookingStatus.CANCELLED,
+            BaseAmount = 20000m
+        };
+        var refundPayment = new Payment
+        {
+            Id = Guid.NewGuid(),
+            BookingId = booking.Id,
+            Kind = PaymentKind.REFUND,
+            Status = PaymentStatus.PENDING,
+            Amount = 10000m,
+            OrderCode = "REF-REJECT0001",
+            Gateway = "PAYOS",
+            CreatedAt = DateTime.UtcNow
+        };
+        db.AddRange(station, booking, refundPayment);
+        await db.SaveChangesAsync();
+
+        var alertMock = new Mock<IUserAlertService>();
+        var opsNotifMock = new Mock<ILockerNotificationService>();
+        var refundSvc = new AdminRefundService(db, NullLogger<AdminRefundService>.Instance, alertMock.Object, opsNotifMock.Object);
+
+        var res = await refundSvc.RejectRefundAsync(refundPayment.Id, admin.Id, new Application.DTOs.Admin.ProcessRefundRequest { Note = "Exceeded daily limit" });
+        Assert.True(res.Success);
+        Assert.Equal(PaymentStatus.FAILED, refundPayment.Status);
+
+        alertMock.Verify(a => a.NotifyUserAsync(
+            traveler.Id,
+            UserAlertCategory.RefundUpdate,
+            "REFUND_REJECTED",
+            It.Is<string>(t => t.Contains("BK-REF-002")),
+            It.Is<string>(b => b.Contains("Exceeded daily limit")),
+            It.Is<string>(t => t.Contains("BK-REF-002")),
+            It.Is<string>(b => b.Contains("Exceeded daily limit") && b.Contains("REF-REJECT0001")),
+            booking.Id,
+            $"/booking-detail?bookingId={booking.Id}",
+            It.IsAny<CancellationToken>()), Times.Once);
+
+        opsNotifMock.Verify(n => n.NotifyOpsNotificationsChangedAsync(It.IsAny<CancellationToken>()), Times.Once);
     }
 }

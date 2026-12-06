@@ -21,6 +21,7 @@ public class BookingService : IBookingService
     private readonly IAccessPinProtector? _pinProtector;
     private readonly IPromotionVoucherService? _promotionService;
     private readonly IUserAlertService? _userAlertService;
+    private readonly ILockerNotificationService? _notifications;
     private readonly ILogger<BookingService> _logger;
 
     public BookingService(
@@ -32,7 +33,8 @@ public class BookingService : IBookingService
         ILogger<BookingService> logger,
         IPromotionVoucherService? promotionService = null,
         IAccessPinProtector? pinProtector = null,
-        IUserAlertService? userAlertService = null)
+        IUserAlertService? userAlertService = null,
+        ILockerNotificationService? notifications = null)
     {
         _context = context;
         _pricingService = pricingService;
@@ -43,6 +45,7 @@ public class BookingService : IBookingService
         _promotionService = promotionService;
         _pinProtector = pinProtector;
         _userAlertService = userAlertService;
+        _notifications = notifications;
     }
 
     /// <summary>
@@ -643,6 +646,15 @@ public class BookingService : IBookingService
         }
 
         await _context.SaveChangesAsync();
+
+        if (_notifications != null)
+        {
+            try { await _notifications.NotifyUserNotificationsChangedAsync(userId); } catch { }
+            if (refundAmount > 0)
+            {
+                try { await _notifications.NotifyOpsNotificationsChangedAsync(); } catch { }
+            }
+        }
 
         if (_promotionService != null && (wasPendingPayment || booking.CancelPolicyRate == 1.00m))
         {

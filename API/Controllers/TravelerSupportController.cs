@@ -14,11 +14,16 @@ namespace API.Controllers;
 [ApiController, Authorize]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 [Route("api/bookings/{bookingId:guid}/support")]
-public class TravelerSupportController(ISmartLockerDbContext db, IPickupDelegationNotifier delegationNotifier) : ControllerBase
+public class TravelerSupportController(
+    ISmartLockerDbContext db,
+    IPickupDelegationNotifier delegationNotifier,
+    ILockerNotificationService? notifications = null,
+    ILostItemEmailNotifier? lostItemEmailNotifier = null) : ControllerBase
 {
     private Guid UserId => Guid.TryParse(User.FindFirstValue("uid") ?? User.FindFirstValue(ClaimTypes.NameIdentifier), out var id) ? id : Guid.Empty;
     private Task<Booking?> Owned(Guid id) => db.Bookings.Include(b => b.Locker).FirstOrDefaultAsync(b => b.Id == id && b.UserId == UserId);
     private sealed record Issued(object Delegations, Guid Id, string Pin, DateTime ExpiresAt, string StationName, string BookingCode, string Contact);
+    private sealed record LostCreated(Guid Id, string Status, LostItemEmailPayload? EmailPayload);
     public record DelegateRequest(string Contact, int ValidMinutes = 60);
     public record ReviewRequest(int Stars, string? Comment, string[]? Criteria);
     public record LostRequest(string Description, string? Photo);
@@ -123,15 +128,30 @@ public class TravelerSupportController(ISmartLockerDbContext db, IPickupDelegati
     }
 
     [HttpPost("lost-items")]
-    public Task<IActionResult> ReportLost(Guid bookingId, LostRequest request) => db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+    public async Task<IActionResult> ReportLost(Guid bookingId, LostRequest request)
     {
-        if (db.Database.IsRelational() && db is DbContext tracked) tracked.ChangeTracker.Clear();
-        await using var transaction = db.Database.IsRelational()
-            ? await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
-        var result = await ReportLostCore(bookingId, request);
-        if (result is OkObjectResult && transaction != null) await transaction.CommitAsync();
-        return result;
-    });
+        var result = await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            if (db.Database.IsRelational() && db is DbContext tracked) tracked.ChangeTracker.Clear();
+            await using var transaction = db.Database.IsRelational()
+                ? await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable) : null;
+            var outcome = await ReportLostCore(bookingId, request);
+            if (outcome is OkObjectResult && transaction != null) await transaction.CommitAsync();
+            return outcome;
+        });
+
+        if (result is not OkObjectResult { Value: LostCreated created }) return result;
+
+        if (notifications != null)
+        {
+            try { await notifications.NotifyOpsNotificationsChangedAsync(); } catch { }
+        }
+        if (lostItemEmailNotifier != null && created.EmailPayload != null)
+        {
+            try { await lostItemEmailNotifier.SendReportReceivedAsync(created.EmailPayload, HttpContext?.RequestAborted ?? default); } catch { }
+        }
+        return Ok(new { created.Id, created.Status });
+    }
 
     private async Task<IActionResult> ReportLostCore(Guid bookingId, LostRequest request)
     {
@@ -141,8 +161,8 @@ public class TravelerSupportController(ISmartLockerDbContext db, IPickupDelegati
             || booking.CheckedOutAt == null || booking.CheckedOutAt < DateTime.UtcNow.AddDays(-7)
             || string.IsNullOrWhiteSpace(request.Description) || request.Description.Length > 2000)
             return BadRequest(new { message = "Báo quên đồ trong vòng 7 ngày sau lấy đồ, mô tả tối đa 2000 ký tự." });
-        if (request.Photo != null && !SupportInput.IsJpeg(request.Photo, 500000))
-            return BadRequest(new { message = "Ảnh minh họa phải là JPEG, tối đa 500 KB." });
+        if (request.Photo != null && !SupportInput.IsSupportedImage(request.Photo, 500000))
+            return BadRequest(new { message = "Ảnh minh họa phải là JPG hoặc PNG, tối đa 500 KB." });
         if (await db.LostItemReports.AnyAsync(x => x.BookingId == bookingId && (x.Status == "OPEN" || x.Status == "FOUND")))
             return Conflict(new { message = "Đã có yêu cầu tìm đồ đang chờ xử lý hoặc bàn giao." });
         var report = new LostItemReport { Id = Guid.NewGuid(), BookingId = bookingId,
@@ -152,15 +172,47 @@ public class TravelerSupportController(ISmartLockerDbContext db, IPickupDelegati
             db.SecurityIncidents.Add(new SecurityIncident { Id = Guid.NewGuid(), IncidentCode = "LF-" + report.Id.ToString("N")[..20],
                 BookingId = booking.Id, LockerId = booking.LockerId.Value, StationId = booking.StationId,
                 ReportedByUserId = UserId, Type = IncidentType.OTHER, Severity = "HIGH", Status = IncidentStatus.OPEN,
-                Description = "Yêu cầu tìm đồ " + report.Id + ": " + report.Description[..Math.Min(report.Description.Length, 800)], CreatedAt = DateTime.UtcNow });
+                Description = "Yêu cầu tìm đồ " + report.Id + ": " + report.Description[..Math.Min(report.Description.Length, 800)],
+                EvidenceImageUrl = request.Photo,
+                CreatedAt = DateTime.UtcNow });
+        var lockerHoldApplied = false;
         if (booking.Locker is { BusinessStatus: LockerBusinessStatus.AVAILABLE } locker
             && !await db.Bookings.AnyAsync(b => b.Id != bookingId && b.LockerId == locker.Id
                 && (b.Status == BookingStatus.PENDING_PAYMENT || b.Status == BookingStatus.CONFIRMED || b.Status == BookingStatus.STORED)))
         {
             locker.BusinessStatus = LockerBusinessStatus.BLOCKED;
             locker.Notes = "Lost item inspection: " + report.Id;
+            lockerHoldApplied = true;
         }
-        await db.SaveChangesAsync(); return Ok(new { report.Id, report.Status });
+        await db.SaveChangesAsync();
+
+        var owner = await db.Users.AsNoTracking()
+            .Where(u => u.Id == UserId && u.DeletedAt == null)
+            .Select(u => new { u.Email, u.FullName })
+            .FirstOrDefaultAsync();
+        LostItemEmailPayload? emailPayload = null;
+        if (owner != null && !string.IsNullOrWhiteSpace(owner.Email))
+        {
+            var stationName = await db.Stations.AsNoTracking()
+                .Where(s => s.Id == booking.StationId)
+                .Select(s => s.Name)
+                .FirstOrDefaultAsync() ?? "SmartLocker Station";
+            emailPayload = new LostItemEmailPayload(
+                ReportId: report.Id,
+                BookingId: booking.Id,
+                BookingCode: booking.BookingCode,
+                RecipientEmail: owner.Email,
+                RecipientName: owner.FullName,
+                StationName: stationName,
+                LockerCode: booking.Locker?.LockerCode,
+                Description: report.Description,
+                Status: report.Status,
+                StaffResponse: null,
+                LockerHoldApplied: lockerHoldApplied,
+                OccurredAtUtc: report.CreatedAt);
+        }
+
+        return Ok(new LostCreated(report.Id, report.Status, emailPayload));
     }
 
     [HttpPost("review")]

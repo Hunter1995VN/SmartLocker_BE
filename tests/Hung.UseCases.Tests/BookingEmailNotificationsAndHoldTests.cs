@@ -420,7 +420,9 @@ public class BookingEmailNotificationsAndHoldTests : IDisposable
         var notifs = await db.Notifications.Where(n => n.UserId == guestId).ToListAsync();
         Assert.Single(notifs);
         Assert.Equal("PUSH", notifs[0].Channel);
-        Assert.Equal("BOOKING_HOLD_15M", notifs[0].NotificationType);
+        // chk_Notif_Type does not allow BOOKING_HOLD_15M: it is stored as GENERIC and shown as a hold notice.
+        Assert.Equal("GENERIC", notifs[0].NotificationType);
+        Assert.Equal("BOOKING_HOLD_15M", API.Controllers.NotificationsController.ResolveDisplayNotificationType(notifs[0]));
     }
 
     [Fact]
@@ -601,6 +603,147 @@ public class BookingEmailNotificationsAndHoldTests : IDisposable
         });
         Assert.False(outsideRes.Success);
         Assert.Contains("ngoài giờ hoạt động", outsideRes.Message);
+    }
+
+    [Fact]
+    public async Task OverdueCheckJobSendsEscalatingOverdueMilestonesWithoutDuplicates()
+    {
+        var bookingId = Guid.NewGuid();
+        using (var scope = _services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+            db.Bookings.Add(new Booking
+            {
+                Id = bookingId,
+                BookingCode = "BK-OV-ESC",
+                UserId = _userA,
+                StationId = _stationId,
+                LockerId = _lockerId,
+                Size = LockerSize.M,
+                Status = BookingStatus.STORED,
+                IsOverdue = true,
+                OverdueSince = DateTime.UtcNow.AddHours(-7),
+                StartAt = DateTime.UtcNow.AddHours(-10),
+                EndAt = DateTime.UtcNow.AddHours(-8),
+                CheckedInAt = DateTime.UtcNow.AddHours(-10)
+            });
+            await db.SaveChangesAsync();
+        }
+
+        _alert.Setup(a => a.NotifyUserAsync(
+                _userA, UserAlertCategory.OverduePenalty,
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<string>(), It.IsAny<string>(), bookingId, It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Callback<Guid, UserAlertCategory, string, string, string, string, string, Guid?, string?, CancellationToken>(
+                (uid, _, type, title, body, _, _, bid, _, _) =>
+                {
+                    using var s = _services.CreateScope();
+                    var d = s.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+                    d.Notifications.Add(new Notification
+                    {
+                        Id = Guid.NewGuid(),
+                        UserId = uid,
+                        BookingId = bid,
+                        NotificationType = type,
+                        Title = title,
+                        Body = body,
+                        CreatedAt = DateTime.UtcNow
+                    });
+                    d.SaveChanges();
+                })
+            .Returns(Task.CompletedTask);
+
+        var job = new OverdueCheckJob(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OverdueCheckJob>.Instance);
+
+        // At 7h overdue -> sends OVERDUE_6H once (second run does not duplicate)
+        await job.RunOnceAsync();
+        await job.RunOnceAsync();
+        _alert.Verify(a => a.NotifyUserAsync(
+            _userA, UserAlertCategory.OverduePenalty, "OVERDUE_6H",
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+            bookingId, "/overdue-debt", It.IsAny<CancellationToken>()), Times.Once);
+
+        // Advance OverdueSince to 73h ago -> sends OVERDUE_72H_WARNING (highest reached milestone) once
+        using (var scope = _services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+            var b = await db.Bookings.SingleAsync(x => x.Id == bookingId);
+            b.OverdueSince = DateTime.UtcNow.AddHours(-73);
+            await db.SaveChangesAsync();
+        }
+
+        await job.RunOnceAsync();
+        await job.RunOnceAsync();
+        _alert.Verify(a => a.NotifyUserAsync(
+            _userA, UserAlertCategory.OverduePenalty, "OVERDUE_72H_WARNING",
+            It.IsAny<string>(), It.Is<string>(m => m.Contains("72")), It.IsAny<string>(), It.IsAny<string>(),
+            bookingId, "/overdue-debt", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task AbandonedPropertyServiceSendsAbandonNoticeOnCreateAndApprove()
+    {
+        var staffId = Guid.NewGuid();
+        var adminId = Guid.NewGuid();
+        var bookingId = Guid.NewGuid();
+
+        using (var scope = _services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<SmartLockerDbContext>();
+            db.Users.AddRange(
+                new User { Id = staffId, FullName = "Staff A", Email = "staff-ab@test.com", Role = UserRole.STAFF, Status = UserStatus.ACTIVE },
+                new User { Id = adminId, FullName = "Admin A", Email = "admin-ab@test.com", Role = UserRole.ADMIN, Status = UserStatus.ACTIVE });
+            db.Bookings.Add(new Booking
+            {
+                Id = bookingId,
+                BookingCode = "BK-AB-72",
+                UserId = _userA,
+                StationId = _stationId,
+                LockerId = _lockerId,
+                Size = LockerSize.M,
+                Status = BookingStatus.STORED,
+                IsOverdue = true,
+                OverdueSince = DateTime.UtcNow.AddHours(-75),
+                StartAt = DateTime.UtcNow.AddHours(-80),
+                EndAt = DateTime.UtcNow.AddHours(-76)
+            });
+            await db.SaveChangesAsync();
+
+            var auditMock = new Mock<IAuditLogService>();
+            var service = new AdminAbandonedPropertyService(
+                db,
+                auditMock.Object,
+                NullLogger<AdminAbandonedPropertyService>.Instance,
+                notifications: null,
+                alertService: _alert.Object);
+
+            var createRes = await service.CreateRecordAsync(new Application.DTOs.Admin.CreateAbandonedPropertyRequest
+            {
+                BookingId = bookingId,
+                LockerId = _lockerId,
+                StationId = _stationId,
+                OverdueHours = 75,
+                ItemDescription = "Blue backpack",
+                PhotoUrls = new List<string> { "https://example.com/photo.jpg" }
+            }, staffId);
+
+            Assert.True(createRes.Success);
+            Assert.NotNull(createRes.Data);
+
+            var approveRes = await service.ApproveRecordAsync(createRes.Data!.Id, new Application.DTOs.Admin.ApproveAbandonedPropertyRequest
+            {
+                Action = "WAREHOUSE_STORAGE",
+                ApprovalNotes = "Stored safely"
+            }, adminId);
+
+            Assert.True(approveRes.Success);
+        }
+
+        _alert.Verify(a => a.NotifyUserAsync(
+            _userA, UserAlertCategory.OverduePenalty, "ABANDON_NOTICE",
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+            bookingId, $"/booking-detail?bookingId={bookingId}", It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
     }
 
     public void Dispose() => _services.Dispose();

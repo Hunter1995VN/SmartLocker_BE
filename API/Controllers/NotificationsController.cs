@@ -21,10 +21,12 @@ using System.Text.Json;
 public class NotificationsController : ControllerBase
 {
     private readonly ISmartLockerDbContext _db;
+    private readonly ILockerNotificationService? _notifications;
 
-    public NotificationsController(ISmartLockerDbContext db)
+    public NotificationsController(ISmartLockerDbContext db, ILockerNotificationService? notifications = null)
     {
         _db = db;
+        _notifications = notifications;
     }
 
     private Guid GetUserId()
@@ -313,6 +315,10 @@ public class NotificationsController : ControllerBase
             notif.ReadAt = DateTime.UtcNow;
             notif.Status = "READ";
             await _db.SaveChangesAsync();
+            if (_notifications != null)
+            {
+                try { await _notifications.NotifyUserNotificationsChangedAsync(userId); } catch { }
+            }
         }
 
         return Ok(ApiResponse<object>.SuccessResponse(new { id = notif.Id, readAt = notif.ReadAt }));
@@ -340,7 +346,13 @@ public class NotificationsController : ControllerBase
         }
 
         if (unread.Count > 0)
+        {
             await _db.SaveChangesAsync();
+            if (_notifications != null)
+            {
+                try { await _notifications.NotifyUserNotificationsChangedAsync(userId); } catch { }
+            }
+        }
 
         return Ok(ApiResponse<object>.SuccessResponse(new { markedCount = unread.Count }));
     }
@@ -388,7 +400,7 @@ public class NotificationsController : ControllerBase
         };
     }
 
-    private static string ResolveDisplayNotificationType(Notification n)
+    public static string ResolveDisplayNotificationType(Notification n)
     {
         var adminType = AdminNotificationSyncService.ResolveDisplayType(n);
         if (adminType != null) return adminType;
@@ -405,6 +417,8 @@ public class NotificationsController : ControllerBase
         if (n.NotificationType == "STORED_CONFIRM") return "CHECK_IN_STORED";
         if (n.NotificationType == "OVERDUE_START") return "OVERDUE_ALERT";
         if (n.NotificationType == "COMPLETED") return "BOOKING_COMPLETED";
+        if (n.NotificationType == "LOST_ITEM_RESOLVED" || n.Title.Contains("yêu cầu tìm đồ", StringComparison.OrdinalIgnoreCase))
+            return "LOST_ITEM_RESOLVED";
         if (n.NotificationType == "GENERIC")
         {
             if (string.Equals(n.DeepLink, "/find-station", StringComparison.OrdinalIgnoreCase))
@@ -415,6 +429,8 @@ public class NotificationsController : ControllerBase
                     return "PROMO_VOUCHER_NEW";
                 return "WELCOME_SYSTEM";
             }
+            if (n.Title.Contains("Giữ chỗ tủ 15 phút", StringComparison.OrdinalIgnoreCase))
+                return "BOOKING_HOLD_15M";
             if (n.Title.Contains("Gia hạn", StringComparison.OrdinalIgnoreCase))
                 return "BOOKING_EXTENDED";
             if (n.Title.Contains("phụ phí quá hạn", StringComparison.OrdinalIgnoreCase))
@@ -443,6 +459,30 @@ public class NotificationsController : ControllerBase
                 "Overdue locker alert",
                 "Your locker booking is overdue. Please settle any surcharge and retrieve your luggage soon."
             ),
+            "OVERDUE_6H" => (
+                "Overdue reminder (6h)",
+                "Your locker booking has been overdue for 6 hours. Please settle the surcharge and retrieve your luggage soon."
+            ),
+            "OVERDUE_24H" => (
+                "Overdue reminder (24h)",
+                "Your locker booking has been overdue for 24 hours and continues to accrue surcharges. Please pick up your luggage soon."
+            ),
+            "OVERDUE_48H" => (
+                "Overdue reminder (48h)",
+                "Your locker booking has been overdue for 48 hours. Please settle the overdue balance and retrieve your luggage."
+            ),
+            "OVERDUE_72H_WARNING" => (
+                "Urgent 72h overdue warning",
+                "Your locker has been overdue for over 72 hours. Per policy, staff may unseal and inventory unclaimed items. Please settle the fee immediately."
+            ),
+            "ABANDON_NOTICE" => (
+                "72h unclaimed luggage notice",
+                "Your overdue luggage has been sealed/processed under our 72-hour policy. Please view your booking details and contact support."
+            ),
+            "LOST_ITEM_RESOLVED" => (
+                "Lost item report update",
+                n.Body
+            ),
             "OVERDUE_SETTLED" => (
                 "Overdue surcharge settled",
                 "Your overdue surcharge has been paid. Please retrieve your luggage within the 15-minute grace window."
@@ -450,6 +490,10 @@ public class NotificationsController : ControllerBase
             "BOOKING_CONFIRMED" => (
                 "Booking confirmed",
                 "Your locker reservation is confirmed. Your QR code & PIN are ready to unlock."
+            ),
+            "BOOKING_HOLD_15M" => (
+                "15-minute locker hold",
+                "Your locker is held for 15 minutes. Complete the payment to confirm your booking."
             ),
             "BOOKING_EXTENDED" => (
                 "Booking extended",

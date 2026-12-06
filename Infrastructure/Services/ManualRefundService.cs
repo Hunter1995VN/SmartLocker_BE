@@ -38,17 +38,20 @@ public class ManualRefundService : IManualRefundService
     private readonly IAuditLogService _auditLog;
     private readonly IPromotionVoucherService _promotionService;
     private readonly ILogger<ManualRefundService> _logger;
+    private readonly ILockerNotificationService? _notifications;
 
     public ManualRefundService(
         ISmartLockerDbContext db,
         IAuditLogService auditLog,
         IPromotionVoucherService promotionService,
-        ILogger<ManualRefundService> logger)
+        ILogger<ManualRefundService> logger,
+        ILockerNotificationService? notifications = null)
     {
         _db = db;
         _auditLog = auditLog;
         _promotionService = promotionService;
         _logger = logger;
+        _notifications = notifications;
     }
 
     private sealed class StoredManualRefundRecord
@@ -148,6 +151,10 @@ public class ManualRefundService : IManualRefundService
             CreatedAt = DateTime.UtcNow
         });
         await _db.SaveChangesAsync();
+        if (_notifications != null && string.Equals(record.Status, "PENDING_APPROVAL", StringComparison.OrdinalIgnoreCase))
+        {
+            try { await _notifications.NotifyOpsNotificationsChangedAsync(); } catch { }
+        }
     }
 
     private async Task<(string Name, string Email, string Role)> GetActorProfileAsync(Guid userId)

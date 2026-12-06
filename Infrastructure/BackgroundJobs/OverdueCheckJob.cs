@@ -15,6 +15,7 @@ public class OverdueCheckJob : BackgroundService
 {
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<OverdueCheckJob> _logger;
+    private readonly HashSet<Guid> _notifiedOfflineDevices = new();
 
     public OverdueCheckJob(IServiceScopeFactory scopeFactory, ILogger<OverdueCheckJob> logger)
     {
@@ -27,6 +28,7 @@ public class OverdueCheckJob : BackgroundService
         using var scope = _scopeFactory.CreateScope();
         var context = scope.ServiceProvider.GetRequiredService<ISmartLockerDbContext>();
         var alertService = scope.ServiceProvider.GetService<IUserAlertService>();
+        var lockerNotifications = scope.ServiceProvider.GetService<ILockerNotificationService>();
 
         var storedBookings = await context.Bookings
             .Include(b => b.PricingPolicy)
@@ -69,6 +71,30 @@ public class OverdueCheckJob : BackgroundService
                 {
                     await context.SaveChangesAsync(stoppingToken);
                     _logger.LogInformation($"Marked {newlyOverdue.Count} bookings as Overdue.");
+                    if (lockerNotifications != null)
+                    {
+                        try { await lockerNotifications.NotifyOpsNotificationsChangedAsync(stoppingToken); } catch { }
+                    }
+                }
+
+                // Phát hiện thiết bị IoT mới mất kết nối (> 2 phút không heartbeat) để đẩy thông báo real-time tới Admin/Staff
+                var heartbeatCutoff = now.AddMinutes(-2);
+                var offlineDeviceIds = await context.IoTDevices.AsNoTracking()
+                    .Where(d => d.ConnectivityStatus == "OFFLINE"
+                        || d.ConnectivityStatus == "DEGRADED"
+                        || d.LastSeenAt == null
+                        || d.LastSeenAt < heartbeatCutoff)
+                    .Select(d => d.Id)
+                    .ToListAsync(stoppingToken);
+
+                var offlineSet = offlineDeviceIds.ToHashSet();
+                var hasNewOffline = offlineDeviceIds.Any(id => !_notifiedOfflineDevices.Contains(id));
+                _notifiedOfflineDevices.IntersectWith(offlineSet);
+                foreach (var id in offlineDeviceIds) _notifiedOfflineDevices.Add(id);
+
+                if (hasNewOffline && lockerNotifications != null)
+                {
+                    try { await lockerNotifications.NotifyOpsNotificationsChangedAsync(stoppingToken); } catch { }
                 }
 
                 if (alertService != null)
@@ -92,6 +118,101 @@ public class OverdueCheckJob : BackgroundService
                             bookingId: b.Id,
                             deepLink: "/overdue-debt",
                             ct: stoppingToken);
+                    }
+
+                    // 1b. Escalating overdue reminders at 6h, 24h, 48h, and 72h past OverdueSince
+                    var activeOverdueBookings = await context.Bookings.AsNoTracking()
+                        .Include(b => b.Station)
+                        .Where(b => b.Status == BookingStatus.STORED && b.IsOverdue && b.OverdueSince != null)
+                        .ToListAsync(stoppingToken);
+
+                    if (activeOverdueBookings.Count > 0)
+                    {
+                        var overdueIds = activeOverdueBookings.Select(b => b.Id).ToList();
+                        var existingMilestoneTypes = await context.Notifications.AsNoTracking()
+                            .Where(n => n.BookingId != null
+                                && overdueIds.Contains(n.BookingId.Value)
+                                && (n.NotificationType == "OVERDUE_6H"
+                                    || n.NotificationType == "OVERDUE_24H"
+                                    || n.NotificationType == "OVERDUE_48H"
+                                    || n.NotificationType == "OVERDUE_72H_WARNING"))
+                            .Select(n => new { BookingId = n.BookingId!.Value, n.NotificationType })
+                            .ToListAsync(stoppingToken);
+
+                        var sentByBooking = existingMilestoneTypes
+                            .GroupBy(x => x.BookingId)
+                            .ToDictionary(g => g.Key, g => g.Select(x => x.NotificationType).ToHashSet());
+
+                        var milestones = new (int Hours, string Type)[]
+                        {
+                            (72, "OVERDUE_72H_WARNING"),
+                            (48, "OVERDUE_48H"),
+                            (24, "OVERDUE_24H"),
+                            (6, "OVERDUE_6H")
+                        };
+
+                        var any72hTriggered = false;
+                        foreach (var b in activeOverdueBookings)
+                        {
+                            var elapsedHours = (now - b.OverdueSince!.Value).TotalHours;
+                            if (elapsedHours < 6) continue;
+
+                            sentByBooking.TryGetValue(b.Id, out var alreadySent);
+
+                            // Pick the highest reached milestone; skip if it or a higher milestone was already sent
+                            string? targetType = null;
+                            int targetHours = 0;
+                            foreach (var (hours, type) in milestones)
+                            {
+                                if (elapsedHours >= hours)
+                                {
+                                    targetType = type;
+                                    targetHours = hours;
+                                    break;
+                                }
+                                if (alreadySent != null && alreadySent.Contains(type))
+                                {
+                                    break;
+                                }
+                            }
+
+                            if (targetType == null || (alreadySent != null && alreadySent.Contains(targetType)))
+                                continue;
+
+                            var stationName = b.Station?.Name ?? "SmartLocker";
+                            var is72h = targetType == "OVERDUE_72H_WARNING";
+                            if (is72h) any72hTriggered = true;
+
+                            var titleVi = is72h
+                                ? $"Cảnh báo 72h: Đơn {b.BookingCode} sắp niêm phong"
+                                : $"Nhắc quá hạn {targetHours}h – Đơn {b.BookingCode}";
+                            var bodyVi = is72h
+                                ? $"Tủ cỡ {b.Size} tại {stationName} đã quá hạn hơn 72 giờ. Theo quy định, nhân viên có thể mở tủ kiểm kê & niêm phong hành lý. Vui lòng thanh toán phụ phí và nhận đồ ngay."
+                                : $"Tủ cỡ {b.Size} tại {stationName} đã quá hạn {targetHours} giờ và đang tiếp tục tính phụ phí. Vui lòng thanh toán và đến nhận đồ sớm.";
+                            var titleEn = is72h
+                                ? $"Urgent 72h Overdue Warning: #{b.BookingCode}"
+                                : $"Overdue Reminder ({targetHours}h): #{b.BookingCode}";
+                            var bodyEn = is72h
+                                ? $"Your size {b.Size} locker at {stationName} has been overdue for over 72 hours. Per policy, staff may unseal and inventory unclaimed items. Please settle the surcharge and retrieve your luggage immediately."
+                                : $"Your size {b.Size} locker at {stationName} has been overdue for {targetHours} hours and continues to accrue surcharges. Please settle the fee and pick up your luggage soon.";
+
+                            await alertService.NotifyUserAsync(
+                                b.UserId,
+                                UserAlertCategory.OverduePenalty,
+                                targetType,
+                                titleVi,
+                                bodyVi,
+                                titleEn,
+                                bodyEn,
+                                bookingId: b.Id,
+                                deepLink: "/overdue-debt",
+                                ct: stoppingToken);
+                        }
+
+                        if (any72hTriggered && lockerNotifications != null)
+                        {
+                            try { await lockerNotifications.NotifyOpsNotificationsChangedAsync(stoppingToken); } catch { }
+                        }
                     }
 
                     // 2. Rental ending soon (15p - 10p before EndAt; re-alerts after each extension)
