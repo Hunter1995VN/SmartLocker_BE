@@ -35,7 +35,9 @@ public class OverdueCheckJob : BackgroundService
             .Include(b => b.Station)
             .Include(b => b.Locker)
             .Include(b => b.Extensions)
-            .Where(b => b.Status == BookingStatus.STORED && b.IsOverdue == false)
+            .Where(b => b.Status == BookingStatus.STORED && b.IsOverdue == false
+                // Đơn trả đồ thất lạc (LFR-) có hạn nhận riêng, không tính quá hạn/nhắc gia hạn.
+                && !b.BookingCode.StartsWith("LFR-"))
             .ToListAsync(stoppingToken);
 
                 var now = DateTime.UtcNow;
