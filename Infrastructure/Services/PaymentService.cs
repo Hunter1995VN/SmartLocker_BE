@@ -240,6 +240,7 @@ public class PaymentService : IPaymentService
 
         string? issuedPin = null;
         DateTime? extendedNewEndAt = null;
+        DateTime? extendedOldEndAt = null;
 
         if (payment.Kind == PaymentKind.BASE)
         {
@@ -284,6 +285,7 @@ public class PaymentService : IPaymentService
                         var newEndAt = prop.GetDateTime();
                         extendedNewEndAt = newEndAt;
                         var oldEndAt = payment.Booking.EndAt;
+                        extendedOldEndAt = oldEndAt;
                         payment.Booking.EndAt = newEndAt;
                         payment.Booking.IsOverdue = false;
                         payment.Booking.OverdueSince = null;
@@ -368,22 +370,30 @@ public class PaymentService : IPaymentService
         }
         else if (payment.Kind == PaymentKind.EXTENSION && extendedNewEndAt.HasValue && _alertService != null)
         {
-            var stationName = await _context.Stations.AsNoTracking()
+            // UC-T07: gửi biên nhận gia hạn (chuông thông báo + email Gmail) đúng một lần cho giao dịch này
+            var station = await _context.Stations.AsNoTracking()
                 .Where(s => s.Id == payment.Booking.StationId)
-                .Select(s => s.Name)
-                .FirstOrDefaultAsync() ?? "SmartLocker";
-            var vnNewEnd = extendedNewEndAt.Value.AddHours(7).ToString("HH:mm dd/MM/yyyy");
+                .Select(s => new { s.Name, s.Address })
+                .FirstOrDefaultAsync();
+            var lockerCode = payment.Booking.LockerId == null ? null : await _context.Lockers.AsNoTracking()
+                .Where(l => l.Id == payment.Booking.LockerId)
+                .Select(l => l.LockerCode)
+                .FirstOrDefaultAsync();
 
-            await _alertService.NotifyUserAsync(
-                payment.Booking.UserId,
-                UserAlertCategory.BookingConfirm,
-                "BOOKING_EXTENDED",
-                $"Gia hạn đơn {payment.Booking.BookingCode} thành công",
-                $"Đơn tại {stationName} đã được gia hạn đến {vnNewEnd}. Mã QR & vé ngoại tuyến đã tự động cập nhật.",
-                $"Booking Extended: #{payment.Booking.BookingCode}",
-                $"Your booking at {stationName} has been extended until {vnNewEnd} (GMT+7). Your QR code and offline ticket have been updated automatically.",
-                bookingId: payment.BookingId,
-                deepLink: $"/booking-detail?bookingId={payment.BookingId}");
+            await _alertService.SendExtensionReceiptAsync(new ExtensionReceipt(
+                UserId: payment.Booking.UserId,
+                BookingId: payment.BookingId,
+                PaymentId: payment.Id,
+                BookingCode: payment.Booking.BookingCode,
+                OrderCode: payment.OrderCode,
+                StationName: station?.Name ?? "SmartLocker",
+                StationAddress: station?.Address,
+                LockerCode: lockerCode,
+                Size: payment.Booking.Size.ToString(),
+                OldEndAtUtc: extendedOldEndAt ?? extendedNewEndAt.Value,
+                NewEndAtUtc: extendedNewEndAt.Value,
+                Amount: payment.Amount,
+                PaidAtUtc: payment.PaidAt ?? DateTime.UtcNow));
         }
         else if (payment.Kind == PaymentKind.OVERDUE && _alertService != null)
         {
