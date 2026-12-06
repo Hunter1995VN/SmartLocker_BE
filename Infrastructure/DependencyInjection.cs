@@ -20,6 +20,7 @@ public static class DependencyInjection
         services.Configure<GeolocationOptions>(config.GetSection("Geolocation"));
         services.AddHttpClient<IWifiGeolocationService, WifiGeolocationService>(c => c.Timeout = TimeSpan.FromSeconds(5));
         services.AddSingleton<Infrastructure.Mqtt.MqttConnectionStatus>();
+        services.AddSingleton<Infrastructure.Mqtt.PendingSelfTests>();
         services.AddSingleton<IMqttPublishService, Infrastructure.Mqtt.MqttPublishService>();
         services.AddScoped<IKioskService, KioskService>();
         services.AddScoped<Infrastructure.Mqtt.DoorEventHandler>();

@@ -1,6 +1,6 @@
 #pragma once
 
-typedef void (*UnlockCallback)(int lockIndex);
+typedef bool (*UnlockCallback)(int lockIndex);
 
 void setUnlockCallback(UnlockCallback cb);
 void startMqtt(bool doorSClosed, bool doorMClosed, bool doorLClosed);

@@ -6,6 +6,7 @@ using Application.DTOs.Common;
 using Application.Interfaces;
 using Domain.Entities;
 using Domain.Enums;
+using Infrastructure.Mqtt;
 using Microsoft.EntityFrameworkCore;
 
 public class AdminStationLockerService : IAdminStationLockerService
@@ -14,15 +15,18 @@ public class AdminStationLockerService : IAdminStationLockerService
     private readonly IAuditLogService _auditLog;
     private readonly ILockerNotificationService? _notifications;
     private readonly IMqttPublishService? _mqtt;
+    private readonly PendingSelfTests _pendingSelfTests;
 
     public AdminStationLockerService(
         ISmartLockerDbContext db,
         IAuditLogService auditLog,
+        PendingSelfTests pendingSelfTests,
         ILockerNotificationService? notifications = null,
         IMqttPublishService? mqtt = null)
     {
         _db = db;
         _auditLog = auditLog;
+        _pendingSelfTests = pendingSelfTests;
         _notifications = notifications;
         _mqtt = mqtt;
     }
@@ -585,77 +589,63 @@ public class AdminStationLockerService : IAdminStationLockerService
         });
     }
 
-    public async Task<ApiResponse<DeviceControlResultDto>> TriggerSelfTestAsync(Guid stationId, Guid adminUserId)
+    public async Task<ApiResponse<DeviceControlResultDto>> TriggerSelfTestAsync(Guid stationId, Guid adminUserId, CancellationToken ct = default)
     {
-        var station = await _db.Stations.FirstOrDefaultAsync(s => s.Id == stationId);
+        var station = await _db.Stations.AsNoTracking().FirstOrDefaultAsync(s => s.Id == stationId, ct);
         if (station == null)
             return ApiResponse<DeviceControlResultDto>.ErrorResponse("Không tìm thấy thông tin trạm.");
 
-        var device = await _db.IoTDevices.FirstOrDefaultAsync(d => d.StationId == stationId);
+        var device = await _db.IoTDevices.AsNoTracking().FirstOrDefaultAsync(d => d.StationId == stationId, ct);
         if (device == null)
             return ApiResponse<DeviceControlResultDto>.ErrorResponse($"Trạm '{station.Name}' chưa được cấu hình mạch phần cứng IoT (Chưa gắn vi điều khiển ESP32).");
 
+        if (!IsDeviceOnline(device, DateTime.UtcNow))
+            return ApiResponse<DeviceControlResultDto>.ErrorResponse("Thiết bị đang offline. Hãy kết nối thiết bị trước khi chạy Self-Test.");
+
         var deviceCode = device.DeviceCode;
+        var requestId = Guid.NewGuid().ToString("N");
+        var response = _pendingSelfTests.TryStart(deviceCode, requestId);
+        if (response == null)
+            return ApiResponse<DeviceControlResultDto>.ErrorResponse("Thiết bị đang chạy Self-Test. Vui lòng đợi kết quả.");
 
-        if (_mqtt != null)
+        try
         {
-            var published = await _mqtt.PublishSelfTestCommandAsync(deviceCode);
-            if (!published)
+            ct.ThrowIfCancellationRequested();
+            var sentAt = DateTime.UtcNow;
+            if (_mqtt == null || !await _mqtt.PublishSelfTestCommandAsync(deviceCode, requestId))
+                return ApiResponse<DeviceControlResultDto>.ErrorResponse("Không thể phát lệnh Self-Test qua MQTT.");
+
+            await _auditLog.LogAsync(
+                adminUserId,
+                null,
+                "STAFF",
+                "DEVICE_SELF_TEST",
+                "Station",
+                stationId.ToString(),
+                $"Kích hoạt Self-Test cho thiết bị '{deviceCode}' tại trạm '{station.Name}'.");
+
+            var diagnostics = await response.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            return ApiResponse<DeviceControlResultDto>.SuccessResponse(new DeviceControlResultDto
             {
-                return ApiResponse<DeviceControlResultDto>.ErrorResponse("Không thể phát lệnh Self-Test qua MQTT (broker mất kết nối).");
-            }
+                DeviceCode = deviceCode,
+                Command = "SELF_TEST",
+                Message = $"Đã nhận kết quả Self-Test từ thiết bị {deviceCode}.",
+                SentAt = sentAt,
+                Diagnostics = diagnostics
+            });
         }
-
-        await _auditLog.LogAsync(
-            adminUserId,
-            null,
-            "STAFF",
-            "DEVICE_SELF_TEST",
-            "Station",
-            stationId.ToString(),
-            $"Kích hoạt chu trình chẩn đoán tự động Self-Test phần cứng cho thiết bị '{deviceCode}' tại trạm '{station.Name}'.");
-
-        var lockers = await _db.Lockers
-            .Where(l => l.StationId == stationId)
-            .ToListAsync();
-
-        var sDoor = lockers.FirstOrDefault(l => l.Size == LockerSize.S)?.DoorState ?? "CLOSED";
-        var mDoor = lockers.FirstOrDefault(l => l.Size == LockerSize.M)?.DoorState ?? "CLOSED";
-        var lDoor = lockers.FirstOrDefault(l => l.Size == LockerSize.L)?.DoorState ?? "CLOSED";
-
-        var diag = new DiagnosticsResultDto
+        catch (TimeoutException)
         {
-            SchemaVersion = 1,
-            DeviceCode = deviceCode,
-            Status = "HEALTHY",
-            DurationMs = 780,
-            Relays = new Dictionary<string, string>
-            {
-                ["S"] = "OK (200ms)",
-                ["M"] = "OK (200ms)",
-                ["L"] = "OK (200ms)"
-            },
-            Doors = new Dictionary<string, string>
-            {
-                ["S"] = sDoor,
-                ["M"] = mDoor,
-                ["L"] = lDoor
-            },
-            WifiRssi = (short)(device.WifiRssi ?? -54),
-            FreeHeapBytes = 184320,
-            UptimeSeconds = device.UptimeSeconds ?? 1420,
-            Timestamp = DateTime.UtcNow.ToString("O")
-        };
-
-        return ApiResponse<DeviceControlResultDto>.SuccessResponse(new DeviceControlResultDto
+            return ApiResponse<DeviceControlResultDto>.ErrorResponse("Thiết bị chưa phản hồi Self-Test trong 10 giây.");
+        }
+        finally
         {
-            DeviceCode = deviceCode,
-            Command = "SELF_TEST",
-            Message = $"Đã phát lệnh chạy chu trình chẩn đoán Self-Test tới ESP32 ({deviceCode}).",
-            SentAt = DateTime.UtcNow,
-            Diagnostics = diag
-        });
+            _pendingSelfTests.Remove(deviceCode);
+        }
     }
+
+    private static bool IsDeviceOnline(IoTDevice device, DateTime now) =>
+        device.ConnectivityStatus == "ONLINE" && device.LastSeenAt >= now.AddMinutes(-2);
 
     public async Task<ApiResponse<List<IoTDeviceDto>>> GetIoTDevicesAsync()
     {
@@ -671,7 +661,7 @@ public class AdminStationLockerService : IAdminStationLockerService
             {
                 // Trạm ĐÃ CẤU HÌNH vi điều khiển phần cứng
                 // Kiểm tra trạng thái thực tế: nếu LastSeenAt quá 2 phút trước thì tính là OFFLINE
-                var isLive = dev.ConnectivityStatus == "ONLINE" && dev.LastSeenAt.HasValue && dev.LastSeenAt.Value >= now.AddMinutes(-2);
+                var isLive = IsDeviceOnline(dev, now);
                 var actualStatus = isLive ? "ONLINE" : "OFFLINE";
 
                 result.Add(new IoTDeviceDto

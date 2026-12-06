@@ -13,7 +13,8 @@ portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
 bool doorStates[3] = { false, false, false };
 uint32_t stateRevisions[3] = { 0, 0, 0 };
 UnlockCallback unlockCb = nullptr;
-volatile bool selfTestRequested = false;
+bool selfTestRequested = false;
+char lastSelfTestRequestId[33] = {};
 volatile bool rebootRequested = false;
 
 const char* LOCKER_IDS[3] = {
@@ -107,6 +108,13 @@ void mqttMessageCallback(char* topic, byte* payload, unsigned int length) {
     Serial.println("\n[MQTT RX] >>> COMMAND: REBOOT ESP32 (UC-S09) <<<");
     rebootRequested = true;
   } else if (strcasecmp(command, "SELF_TEST") == 0) {
+    char requestId[34] = {};
+    extractJsonField(buf, "requestId", requestId, sizeof(requestId));
+    if (strlen(requestId) != 32 || strspn(requestId, "0123456789abcdef") != 32 ||
+        selfTestRequested || strcmp(lastSelfTestRequestId, requestId) == 0) {
+      return;
+    }
+    strcpy(lastSelfTestRequestId, requestId);
     Serial.println("\n[MQTT RX] >>> COMMAND: HARDWARE SELF-TEST (UC-S07) <<<");
     selfTestRequested = true;
   }
@@ -221,12 +229,15 @@ void telemetryTask(void*) {
       Serial.println("\n[SELF-TEST] Starting hardware self-test routine...");
       uint32_t testStart = millis();
 
+      const char* relayResult[3];
+      bool allRelaysOk = true;
       for (int i = 0; i < 3; i++) {
         Serial.printf("[SELF-TEST] Cycling relay %s...\n", LOCKER_CODES[i]);
-        if (unlockCb) {
-          unlockCb(i);
-        }
-        vTaskDelay(pdMS_TO_TICKS(350));
+        const bool started = unlockCb && unlockCb(i);
+        relayResult[i] = started ? "OK" : "FAIL";
+        allRelaysOk = allRelaysOk && started;
+        // Allow the 500 ms relay pulse to end before starting the next one.
+        vTaskDelay(pdMS_TO_TICKS(550));
       }
 
       uint32_t duration = millis() - testStart;
@@ -237,23 +248,28 @@ void telemetryTask(void*) {
       lClosed = doorStates[2];
       portEXIT_CRITICAL(&stateMux);
 
-      char diagPayload[384];
+      char diagPayload[512];
       char diagTopic[128];
       snprintf(diagTopic, sizeof(diagTopic), "smartlocker/devices/%s/diagnostics", DEVICE_CODE);
 
-      snprintf(diagPayload, sizeof(diagPayload),
-        "{\"schemaVersion\":1,\"deviceCode\":\"%s\",\"status\":\"HEALTHY\","
-        "\"durationMs\":%u,\"relays\":{\"S\":\"OK\",\"M\":\"OK\",\"L\":\"OK\"},"
+      const int written = snprintf(diagPayload, sizeof(diagPayload),
+        "{\"schemaVersion\":1,\"deviceCode\":\"%s\",\"requestId\":\"%s\",\"status\":\"%s\","
+        "\"durationMs\":%u,\"relays\":{\"S\":\"%s\",\"M\":\"%s\",\"L\":\"%s\"},"
         "\"doors\":{\"S\":\"%s\",\"M\":\"%s\",\"L\":\"%s\"},"
         "\"wifiRssi\":%d,\"freeHeapBytes\":%u,\"uptimeSeconds\":%lu}",
-        DEVICE_CODE, duration,
+        DEVICE_CODE, lastSelfTestRequestId, allRelaysOk ? "HEALTHY" : "DEGRADED", duration,
+        relayResult[0], relayResult[1], relayResult[2],
         sClosed ? "CLOSED" : "OPEN",
         mClosed ? "CLOSED" : "OPEN",
         lClosed ? "CLOSED" : "OPEN",
         WiFi.RSSI(), esp_get_free_heap_size(), (unsigned long)(now / 1000));
 
-      mqtt.publish(diagTopic, diagPayload, false);
-      Serial.printf("[SELF-TEST] Diagnostics published:\n%s\n", diagPayload);
+      if (written > 0 && written < (int)sizeof(diagPayload)) {
+        const bool published = mqtt.publish(diagTopic, diagPayload, false);
+        Serial.printf("[SELF-TEST] Diagnostics publish %s:\n%s\n", published ? "OK" : "FAILED", diagPayload);
+      } else {
+        Serial.println("[SELF-TEST] Diagnostics payload truncated; publish skipped.");
+      }
     }
 
     // 3. NTP Time check (UTC)

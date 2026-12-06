@@ -152,13 +152,13 @@ public class AdminStationsController : ControllerBase
     /// </summary>
     [HttpPost("{stationId:guid}/self-test")]
     [Authorize(Roles = "ADMIN,STAFF")]
-    public async Task<IActionResult> TriggerSelfTest(Guid stationId)
+    public async Task<IActionResult> TriggerSelfTest(Guid stationId, CancellationToken ct)
     {
         var userId = GetUserId();
         if (userId == Guid.Empty)
             return Unauthorized(new { message = "Không xác định được người dùng" });
 
-        var result = await _stationLockerService.TriggerSelfTestAsync(stationId, userId);
+        var result = await _stationLockerService.TriggerSelfTestAsync(stationId, userId, ct);
         if (!result.Success)
             return BadRequest(result);
         return Ok(result);
