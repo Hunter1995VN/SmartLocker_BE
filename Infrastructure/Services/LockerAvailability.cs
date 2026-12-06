@@ -22,10 +22,13 @@ public static class LockerAvailability
     {
         var ready = await ReadyLockers(db, stationId, now).CountAsync(l => l.Size == size);
         // Assigned reservations already exclude their locker above; subtract only size reservations.
-        var reservations = await db.Bookings.CountAsync(b => b.StationId == stationId && b.Size == size
-            && b.LockerId == null && b.StartAt < to && b.EndAt > from
-            && (b.Status == BookingStatus.CONFIRMED
-                || (b.Status == BookingStatus.PENDING_PAYMENT && b.PaymentExpiresAt > now)));
+        var reservations = await UnassignedReservations(db, stationId, from, to, now).CountAsync(b => b.Size == size);
         return Math.Max(0, ready - reservations);
     }
+
+    public static IQueryable<Booking> UnassignedReservations(ISmartLockerDbContext db, Guid stationId,
+        DateTime from, DateTime to, DateTime now) =>
+        db.Bookings.Where(b => b.StationId == stationId && b.LockerId == null && b.StartAt < to && b.EndAt > from
+            && (b.Status == BookingStatus.CONFIRMED
+                || (b.Status == BookingStatus.PENDING_PAYMENT && b.PaymentExpiresAt > now)));
 }

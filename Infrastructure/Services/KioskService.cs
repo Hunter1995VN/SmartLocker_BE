@@ -195,7 +195,8 @@ public class KioskService : IKioskService
             assignedLocker.BusinessStatus = LockerBusinessStatus.RESERVED;
         }
 
-        if (assignedLocker.StationId != request.StationId || assignedLocker.Size != booking.Size
+        // A staff-approved spare can be larger than the purchased size.
+        if (assignedLocker.StationId != request.StationId || assignedLocker.Size < booking.Size
             || assignedLocker.HealthStatus != LockerHealthStatus.HEALTHY
             || assignedLocker.DoorState != "CLOSED"
             || assignedLocker.BusinessStatus is not (LockerBusinessStatus.RESERVED or LockerBusinessStatus.AVAILABLE))
@@ -314,7 +315,7 @@ public class KioskService : IKioskService
         if (booking.Locker == null)
             return ApiResponse<KioskCheckOutResponse>.ErrorResponse("Không tìm thấy thông tin ô tủ của đơn đặt.");
 
-        if (booking.Locker.StationId != request.StationId || booking.Locker.Size != booking.Size
+        if (booking.Locker.StationId != request.StationId || booking.Locker.Size < booking.Size
             || booking.Locker.BusinessStatus != LockerBusinessStatus.OCCUPIED)
             return ApiResponse<KioskCheckOutResponse>.ErrorResponse("Ô tủ không khớp trạng thái lưu trữ.");
         if (booking.Locker.DoorState != "CLOSED")

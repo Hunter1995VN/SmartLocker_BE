@@ -53,7 +53,10 @@ public class SwapSpareLockerRequest
 {
     public string Reason { get; set; } = "Kẹt chốt cơ học / Cửa không bung";
     public bool OpenNewLocker { get; set; } = true;
+    public Guid? SpareLockerId { get; set; }
 }
+
+public record SpareLockerOptionDto(Guid LockerId, string LockerCode, string Size);
 
 public class SwapSpareLockerResultDto
 {
@@ -62,6 +65,7 @@ public class SwapSpareLockerResultDto
     public Guid NewLockerId { get; set; }
     public string NewLockerCode { get; set; } = string.Empty;
     public string Size { get; set; } = string.Empty;
+    public bool? UnlockCommandSent { get; set; }
     public Guid? BookingId { get; set; }
     public string? BookingCode { get; set; }
     public string Message { get; set; } = string.Empty;

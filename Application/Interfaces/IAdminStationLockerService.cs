@@ -36,6 +36,7 @@ public interface IAdminStationLockerService
     /// <summary>
     /// UC-S12: Đổi hộc tủ dự phòng khi hộc tủ được gán bị kẹt cơ học.
     /// </summary>
+    Task<ApiResponse<IReadOnlyList<SpareLockerOptionDto>>> GetSpareLockerOptionsAsync(Guid lockerId);
     Task<ApiResponse<SwapSpareLockerResultDto>> SwapSpareLockerAsync(Guid lockerId, SwapSpareLockerRequest request, Guid adminUserId);
 
     /// <summary>

@@ -1,4 +1,5 @@
 using Application.DTOs.Kiosk;
+using Application.DTOs.Admin;
 using Application.Interfaces;
 using Domain.Entities;
 using Domain.Enums;
@@ -45,6 +46,113 @@ public class KioskTests : IDisposable
 
     private KioskCheckInRequest Request(string type = "ACCESS_CODE", string payload = "01234567") =>
         new() { StationId = booking.StationId, CredentialType = type, Payload = payload };
+
+    private Locker AddSpare(string code, LockerSize size, Guid? deviceId = null)
+    {
+        var spare = new Locker
+        {
+            Id = Guid.NewGuid(), LockerCode = code, Size = size, StationId = booking.StationId,
+            IoTDeviceId = deviceId ?? locker.IoTDeviceId, DoorState = "CLOSED"
+        };
+        db.Lockers.Add(spare);
+        return spare;
+    }
+
+    private AdminStationLockerService SwapService =>
+        new(db, Mock.Of<IAuditLogService>(), new PendingSelfTests(), notifications.Object, mqtt.Object);
+
+    [Fact]
+    public async Task SpareSwapShowsOnlySameSizeWhileOneIsAvailable()
+    {
+        var same = AddSpare("S-02", LockerSize.S);
+        var larger = AddSpare("M-01", LockerSize.M);
+        await db.SaveChangesAsync();
+
+        Assert.Equal(same.Id, Assert.Single((await SwapService.GetSpareLockerOptionsAsync(locker.Id)).Data!).LockerId);
+        var rejected = await SwapService.SwapSpareLockerAsync(locker.Id,
+            new SwapSpareLockerRequest { SpareLockerId = larger.Id }, Guid.NewGuid());
+        Assert.False(rejected.Success);
+        Assert.Equal(locker.Id, booking.LockerId);
+        Assert.Empty(db.MaintenanceTickets);
+
+        var result = await SwapService.SwapSpareLockerAsync(locker.Id,
+            new SwapSpareLockerRequest { SpareLockerId = same.Id, OpenNewLocker = false }, Guid.NewGuid());
+        Assert.True(result.Success);
+        Assert.Equal(same.Id, booking.LockerId);
+        Assert.Equal(LockerBusinessStatus.MAINTENANCE, locker.BusinessStatus);
+        Assert.Equal(LockerBusinessStatus.RESERVED, same.BusinessStatus);
+        Assert.Single(db.MaintenanceTickets);
+    }
+
+    [Theory]
+    [InlineData(BookingStatus.CONFIRMED)]
+    [InlineData(BookingStatus.STORED)]
+    public async Task KioskAcceptsLargerSpareWithoutChangingBookedSizeOrPrice(BookingStatus status)
+    {
+        booking.Status = status;
+        booking.BaseAmount = 15000;
+        if (status == BookingStatus.STORED)
+            booking.CheckedOutAt = DateTime.UtcNow;
+        booking.KioskSessionHash = "stale-session";
+        AddSpare("S-OPEN", LockerSize.S).DoorState = "OPEN";
+        AddSpare("L-01", LockerSize.L);
+        var medium = AddSpare("M-01", LockerSize.M);
+        await db.SaveChangesAsync();
+
+        var options = await SwapService.GetSpareLockerOptionsAsync(locker.Id);
+        Assert.Equal(new[] { "M", "L" }, options.Data!.Select(option => option.Size));
+        var swap = await SwapService.SwapSpareLockerAsync(locker.Id, new() { OpenNewLocker = false }, Guid.NewGuid());
+        Assert.True(swap.Success);
+        Assert.Equal(medium.Id, swap.Data!.NewLockerId);
+        Assert.Equal("M", swap.Data.Size);
+        Assert.Equal(LockerSize.S, booking.Size);
+        Assert.Equal(15000m, booking.BaseAmount);
+        Assert.Null(booking.CheckedOutAt);
+        Assert.Null(booking.KioskSessionHash);
+        if (status == BookingStatus.STORED)
+            Assert.Equal(medium.Id, (await Pickup()).Data!.LockerId);
+        else
+            Assert.Equal(medium.Id, (await Service.CheckInAsync(Request())).Data!.LockerId);
+    }
+
+    [Fact]
+    public async Task SpareSwapDoesNotUseCapacityPromisedToAnUnassignedBooking()
+    {
+        var spare = AddSpare("M-01", LockerSize.M);
+        db.Bookings.Add(new Booking
+        {
+            Id = Guid.NewGuid(), StationId = booking.StationId, Size = LockerSize.M,
+            Status = BookingStatus.CONFIRMED, StartAt = booking.StartAt, EndAt = booking.EndAt
+        });
+        await db.SaveChangesAsync();
+
+        Assert.Empty((await SwapService.GetSpareLockerOptionsAsync(locker.Id)).Data!);
+        Assert.False((await SwapService.SwapSpareLockerAsync(locker.Id, new(), Guid.NewGuid())).Success);
+        Assert.Equal(locker.Id, booking.LockerId);
+        Assert.Equal(LockerBusinessStatus.AVAILABLE, spare.BusinessStatus);
+        mqtt.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task SpareUnlockDispatchTargetsTheNewLockersDeviceAndReportsFailure()
+    {
+        var alternate = new IoTDevice
+        {
+            Id = Guid.NewGuid(), StationId = booking.StationId, DeviceCode = "SPARE-DEVICE", LastSeenAt = DateTime.UtcNow
+        };
+        db.IoTDevices.Add(alternate);
+        var spare = AddSpare("M-01", LockerSize.M, alternate.Id);
+        mqtt.Setup(m => m.PublishUnlockCommandAsync("SPARE-DEVICE", spare.Id, spare.LockerCode, null, 500))
+            .ReturnsAsync(false);
+        await db.SaveChangesAsync();
+
+        var result = await SwapService.SwapSpareLockerAsync(locker.Id, new(), Guid.NewGuid());
+
+        Assert.True(result.Success);
+        Assert.False(result.Data!.UnlockCommandSent);
+        Assert.Equal(spare.Id, booking.LockerId);
+        mqtt.Verify(m => m.PublishUnlockCommandAsync("SPARE-DEVICE", spare.Id, spare.LockerCode, null, 500), Times.Once);
+    }
 
     [Fact] public async Task NumericPinIsHashedAndCommandDoesNotCompleteCheckIn()
     {
