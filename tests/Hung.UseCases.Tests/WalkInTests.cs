@@ -1,14 +1,20 @@
 using API.Controllers;
+using API.Services;
 using Application.DTOs.Booking;
 using Application.DTOs.Common;
+using Application.DTOs.Kiosk;
+using Application.DTOs.Payment;
 using Application.Interfaces;
 using Domain.Entities;
 using Domain.Enums;
 using Infrastructure.Data;
+using Infrastructure.Mqtt;
 using Infrastructure.Services;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
 
@@ -154,6 +160,61 @@ public class WalkInTests : IDisposable
     {
         Assert.IsType<BadRequestObjectResult>(await Controller.Create(new(Guid.NewGuid(), "M", 2, phone)));
         Assert.Empty(db.Users); bookings.VerifyNoOtherCalls();
+    }
+
+    [Fact] public async Task EndToEndWalkInCreatePayAndCheckInWorksWithRealServices()
+    {
+        var now = DateTime.UtcNow;
+        var station = new Station { Id = Guid.NewGuid(), Name = "SmartLocker Tủ Di Động", Status = StationStatus.ACTIVE, OpensAt = TimeOnly.MinValue, ClosesAt = new TimeOnly(23, 59) };
+        var device = new IoTDevice { Id = Guid.NewGuid(), StationId = station.Id, DeviceCode = "ESP32-TEST", ConnectivityStatus = "ONLINE", LastSeenAt = now };
+        var locker = new Locker { Id = Guid.NewGuid(), StationId = station.Id, IoTDeviceId = device.Id, LockerCode = "DAD-M-01", Size = LockerSize.M, BusinessStatus = LockerBusinessStatus.AVAILABLE, HealthStatus = LockerHealthStatus.HEALTHY, DoorState = "CLOSED" };
+        var policy = new PricingPolicy { Id = Guid.NewGuid(), StationId = station.Id, Size = LockerSize.M, PricePerBlock = 15000m, BlockHours = 1, MinHours = 1, MaxHours = 72, OverdueFeePerHour = 22500m, EffectiveFrom = now.AddDays(-1) };
+        db.AddRange(station, device, locker, policy);
+        await db.SaveChangesAsync();
+
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> {
+            ["JwtSettings:SecretKey"] = "TestSecretKeyForUnitTestingAtLeast32Bytes!",
+            ["OfflineTicket:HmacSecret"] = "TestOfflineHmacSecretAtLeast32Bytes!"
+        }).Build();
+        var pinProtector = new AccessPinProtector(config);
+        var offlineTicket = new OfflineTicketService(db, config, NullLogger<OfflineTicketService>.Instance, pinProtector);
+        var pricing = new PricingService(db);
+        var gateway = new Mock<IPaymentGatewayService>();
+        gateway.Setup(g => g.CreatePaymentLinkAsync(It.IsAny<long>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>()))
+            .ReturnsAsync(new PaymentLinkResult { CheckoutUrl = "https://pay.payos.vn/web/test", PaymentLinkId = "pl_123", QrCode = "000201010212..." });
+        gateway.Setup(g => g.GetPaymentStatusAsync(It.IsAny<long>())).ReturnsAsync("PAID");
+
+        var paymentService = new PaymentService(db, gateway.Object, offlineTicket, NullLogger<PaymentService>.Instance, pinProtector);
+        var realBookings = new BookingService(db, pricing, gateway.Object, paymentService, offlineTicket, NullLogger<BookingService>.Instance, pinProtector: pinProtector);
+        var realController = new WalkInController(db, realBookings) { ControllerContext = new() { HttpContext = new DefaultHttpContext() } };
+
+        var jsonOpts = new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase };
+
+        // 1. Create Walk-in booking & session
+        var createRes = Assert.IsType<OkObjectResult>(await realController.Create(new(station.Id, "M", 1, "0338845295")));
+        var createJson = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(createRes.Value, jsonOpts)).RootElement;
+        var sessionId = createJson.GetProperty("id").GetGuid();
+        var secret = createJson.GetProperty("secret").GetString()!;
+        var bookingId = createJson.GetProperty("payment").GetProperty("bookingId").GetGuid();
+        Assert.Equal(15000m, createJson.GetProperty("payment").GetProperty("amount").GetDecimal());
+        Assert.Equal("000201010212...", createJson.GetProperty("payment").GetProperty("qrCode").GetString());
+
+        // 2. Poll Status (gateway reports PAID -> PaymentService issues 8-digit PIN)
+        var statusRes = Assert.IsType<OkObjectResult>(await realController.Status(sessionId, new(secret)));
+        var statusJson = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(statusRes.Value, jsonOpts)).RootElement;
+        Assert.Equal("CONFIRMED", statusJson.GetProperty("status").GetString());
+        var pin = statusJson.GetProperty("accessCode").GetString()!;
+        Assert.Matches(@"^\d{8}$", pin);
+
+        // 3. Kiosk Check-in with that 8-digit PIN unlocks ESP32 via MQTT
+        var mqtt = new Mock<IMqttPublishService>();
+        mqtt.Setup(m => m.PublishUnlockCommandAsync("ESP32-TEST", locker.Id, "DAD-M-01", It.IsAny<string?>(), 500)).ReturnsAsync(true);
+        var kioskService = new KioskService(db, mqtt.Object, new Mock<ILockerNotificationService>().Object, pricing, NullLogger<KioskService>.Instance);
+        var checkIn = await kioskService.CheckInAsync(new KioskCheckInRequest { StationId = station.Id, CredentialType = "ACCESS_CODE", Payload = pin });
+        Assert.True(checkIn.Success);
+        Assert.Equal(bookingId, checkIn.Data!.BookingId);
+        Assert.Equal("DAD-M-01", checkIn.Data.LockerCode);
+        mqtt.Verify(m => m.PublishUnlockCommandAsync("ESP32-TEST", locker.Id, "DAD-M-01", It.IsAny<string?>(), 500), Times.Once);
     }
 
     public void Dispose() => db.Dispose();
