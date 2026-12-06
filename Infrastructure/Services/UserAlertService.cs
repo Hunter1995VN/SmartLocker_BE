@@ -83,14 +83,28 @@ public class UserAlertService : IUserAlertService
                 });
             }
 
-            // 2. Email Notification (khi EnableEmail = true — luôn gửi bằng tiếng Anh, bỏ qua email ảo @guest.invalid)
-            var isDeliverableEmail = !string.IsNullOrWhiteSpace(user.Email)
-                && !user.Email.EndsWith("@guest.invalid", StringComparison.OrdinalIgnoreCase);
+            // 2. Email Notification (khi EnableEmail = true — luôn gửi bằng tiếng Anh; nếu khách Walk-in có email liên hệ thì gửi tới email đó)
+            var recipientEmail = user.Email;
+            if (!string.IsNullOrWhiteSpace(recipientEmail)
+                && recipientEmail.EndsWith("@guest.invalid", StringComparison.OrdinalIgnoreCase))
+            {
+                recipientEmail = await _db.AuditLogs.AsNoTracking()
+                    .Where(a => a.Action == "WALKIN_CONTACT_EMAIL"
+                        && a.TargetEntity == "User"
+                        && a.TargetId == userId.ToString()
+                        && a.UserEmail != null)
+                    .OrderByDescending(a => a.CreatedAt)
+                    .Select(a => a.UserEmail)
+                    .FirstOrDefaultAsync(ct);
+            }
+
+            var isDeliverableEmail = !string.IsNullOrWhiteSpace(recipientEmail)
+                && !recipientEmail.EndsWith("@guest.invalid", StringComparison.OrdinalIgnoreCase);
 
             if (prefs.EnableEmail && isDeliverableEmail)
             {
                 var (emailSent, emailErr) = await TrySendEmailAsync(
-                    user.Email!, user.FullName, titleEn, bodyEn, deepLink, notificationType, category, isEn: true, ct);
+                    recipientEmail!, user.FullName, titleEn, bodyEn, deepLink, notificationType, category, isEn: true, ct);
                 AddTracked(pending, new Notification
                 {
                     Id = Guid.NewGuid(),
