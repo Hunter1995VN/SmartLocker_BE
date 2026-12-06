@@ -24,6 +24,7 @@ public class BookingListItemDto
     public bool IsOverdue { get; set; }
     public DateTime? OverdueSince { get; set; }
     public int? OverdueHours { get; set; }
+    public int? GracePeriodMinutes { get; set; }
     public decimal? OverdueFeePerHour { get; set; }
     public decimal? CurrentOverdueFee { get; set; }
     public bool CanExtend { get; set; }

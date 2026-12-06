@@ -10,11 +10,13 @@ public class AdminBookingService : IAdminBookingService
 {
     private readonly ISmartLockerDbContext _db;
     private readonly IAuditLogService _auditLog;
+    private readonly IAccessPinProtector? _pinProtector;
 
-    public AdminBookingService(ISmartLockerDbContext db, IAuditLogService auditLog)
+    public AdminBookingService(ISmartLockerDbContext db, IAuditLogService auditLog, IAccessPinProtector? pinProtector = null)
     {
         _db = db;
         _auditLog = auditLog;
+        _pinProtector = pinProtector;
     }
 
     public async Task<ApiResponse<PagedResult<AdminBookingListItemDto>>> GetBookingsAsync(
@@ -299,7 +301,7 @@ public class AdminBookingService : IAdminBookingService
         return ApiResponse<AdminBookingDetailDto>.SuccessResponse(MapToDetailDto(booking), "Đã hoàn tất đơn hàng và giải phóng ô tủ thành công.");
     }
 
-    private static AdminBookingDetailDto MapToDetailDto(Domain.Entities.Booking b)
+    private AdminBookingDetailDto MapToDetailDto(Domain.Entities.Booking b)
     {
         return new AdminBookingDetailDto
         {
@@ -326,7 +328,7 @@ public class AdminBookingService : IAdminBookingService
             LockerId = b.LockerId,
             LockerCode = b.Locker?.LockerCode,
             CancellationReason = b.CancellationReason,
-            AccessCode = b.AccessCredential?.ProtectedAccessCode,
+            AccessCode = OnlineTicket.GetDisplayPin(b.AccessCredential, _pinProtector),
             Payments = b.Payments
                 .OrderByDescending(p => p.CreatedAt)
                 .Select(p => new AdminBookingPaymentDto
