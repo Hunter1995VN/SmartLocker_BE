@@ -134,6 +134,21 @@ public class WalkInTests : IDisposable
         bookings.VerifyNoOtherCalls();
     }
 
+    [Fact] public async Task ReservedSizeWithoutFreeCapacityNeverCreatesGuestOrBooking()
+    {
+        var now = DateTime.UtcNow;
+        var station = new Station { Id = Guid.NewGuid(), Name = "Trạm đã đặt hết", Status = StationStatus.ACTIVE };
+        var device = new IoTDevice { Id = Guid.NewGuid(), StationId = station.Id, DeviceCode = "ESP-01", ConnectivityStatus = "ONLINE", LastSeenAt = now };
+        var locker = new Locker { Id = Guid.NewGuid(), StationId = station.Id, IoTDeviceId = device.Id, LockerCode = "L-01", Size = LockerSize.L, BusinessStatus = LockerBusinessStatus.AVAILABLE, HealthStatus = LockerHealthStatus.HEALTHY, DoorState = "CLOSED" };
+        var existing = new Booking { Id = Guid.NewGuid(), UserId = Guid.NewGuid(), StationId = station.Id, LockerId = null, Size = LockerSize.L, Status = BookingStatus.CONFIRMED, StartAt = now.AddMinutes(-10), EndAt = now.AddHours(2), BookingCode = "BK-TEST-1" };
+        db.AddRange(station, device, locker, existing);
+        await db.SaveChangesAsync();
+        var bad = Assert.IsType<BadRequestObjectResult>(await Controller.Create(new(station.Id, "L", 1, "0901234567")));
+        Assert.Contains("ô tủ phù hợp", System.Text.Json.JsonSerializer.Serialize(bad.Value, new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
+        Assert.Empty(db.Users); Assert.Empty(db.WalkInSessions);
+        bookings.VerifyNoOtherCalls();
+    }
+
     [Theory] [InlineData("guest@example.com")] [InlineData("++++12345678")] [InlineData("1234567")]
     public async Task WalkInRequiresARealPhoneNumber(string phone)
     {
