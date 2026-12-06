@@ -41,4 +41,31 @@ public static class SupportInput
         }
         catch (FormatException) { return false; }
     }
+
+    public static bool IsPng(string? data, int maxBytes)
+    {
+        const string prefix = "data:image/png;base64,";
+        if (data == null || !data.StartsWith(prefix, StringComparison.Ordinal) || data.Length > prefix.Length + 4 * ((maxBytes + 2) / 3)) return false;
+        try
+        {
+            var bytes = Convert.FromBase64String(data[prefix.Length..]);
+            // PNG signature (8) + IHDR length/type/data/crc (25) + IEND (12) = 45 bytes minimum
+            if (bytes.Length < 45 || bytes.Length > maxBytes) return false;
+            ReadOnlySpan<byte> sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+            if (!bytes.AsSpan(0, 8).SequenceEqual(sig)) return false;
+            // First chunk must be IHDR (length 13, type 'IHDR', non-zero width/height)
+            var ihdrLen = (bytes[8] << 24) | (bytes[9] << 16) | (bytes[10] << 8) | bytes[11];
+            if (ihdrLen != 13 || bytes[12] != 'I' || bytes[13] != 'H' || bytes[14] != 'D' || bytes[15] != 'R') return false;
+            var width = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+            var height = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+            if (width <= 0 || height <= 0) return false;
+            // Must end with IEND chunk
+            ReadOnlySpan<byte> iend = [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];
+            return bytes.AsSpan(bytes.Length - 12, 12).SequenceEqual(iend);
+        }
+        catch (FormatException) { return false; }
+    }
+
+    public static bool IsSupportedImage(string? data, int maxBytes)
+        => IsJpeg(data, maxBytes) || IsPng(data, maxBytes);
 }
