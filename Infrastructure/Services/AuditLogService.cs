@@ -60,7 +60,8 @@ public class AuditLogService : IAuditLogService
     {
         var baseQuery = _db.AuditLogs.AsNoTracking()
             .Where(a => a.Action != "USER_NOTIFICATION_PREFS" && a.Action != "PROMO_META_SNAPSHOT" && a.Action != "MANUAL_REFUND_META"
-                && a.Action != RefundCaseStore.MetaAction && a.Action != RefundCaseStore.SavedAccountAction);
+                && a.Action != RefundCaseStore.MetaAction && a.Action != RefundCaseStore.SavedAccountAction
+                && a.Action != LostItemCaseStore.MetaAction && a.Action != LostItemCaseStore.PhotoAction);
 
         // Thống kê tổng quan trên toàn bộ AuditLogs an ninh
         var totalAll = await baseQuery.CountAsync();

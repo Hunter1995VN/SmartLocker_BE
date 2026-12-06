@@ -429,6 +429,7 @@ public class BookingService : IBookingService
             if (booking == null) return ApiResponse<CreateBookingResponse>.ErrorResponse("Không tìm thấy đặt tủ.");
             if (booking.UserId != userId) return ApiResponse<CreateBookingResponse>.ErrorResponse("Không có quyền.");
             if (booking.Status != BookingStatus.STORED) return ApiResponse<CreateBookingResponse>.ErrorResponse("Chỉ có thể gia hạn khi đang gửi đồ (trạng thái STORED).");
+            if (LostItemCaseStore.IsReturnBookingCode(booking.BookingCode)) return ApiResponse<CreateBookingResponse>.ErrorResponse("Đơn trả đồ thất lạc không thể gia hạn. Vui lòng lấy đồ trước hạn hoặc liên hệ nhân viên.");
             if (request.NewEndAt <= booking.EndAt) return ApiResponse<CreateBookingResponse>.ErrorResponse("Thời gian gia hạn phải lớn hơn thời gian kết thúc hiện tại.");
 
             var existingPendingPayment = await _context.Payments
