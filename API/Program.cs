@@ -158,6 +158,7 @@ builder.Services.AddScoped<IBookingService, BookingService>();
 builder.Services.AddScoped<IAdminRefundService, AdminRefundService>();
 builder.Services.AddScoped<ICustomerRefundService, CustomerRefundService>();
 builder.Services.AddScoped<ILostItemWorkflowService, LostItemWorkflowService>();
+builder.Services.AddScoped<IKioskTempOpenService, KioskTempOpenService>();
 builder.Services.AddScoped<IPaymentService, PaymentService>();
 
 // === Background Jobs (Nhiệm) ===
