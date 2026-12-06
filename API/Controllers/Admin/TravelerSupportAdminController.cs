@@ -86,7 +86,7 @@ public class TravelerSupportAdminController(
             UserId = report.Booking.UserId,
             BookingId = report.BookingId,
             Channel = "PUSH",
-            NotificationType = "LOST_ITEM_RESOLVED",
+            NotificationType = "GENERIC",
             Title = "Phản hồi yêu cầu tìm đồ",
             Body = request.Status + ": " + trimmedResponse,
             DeepLink = $"/booking-detail?bookingId={report.BookingId}",
