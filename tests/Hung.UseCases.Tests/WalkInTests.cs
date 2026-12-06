@@ -28,13 +28,14 @@ public class WalkInTests : IDisposable
     private WalkInController Controller => new(db, bookings.Object) { ControllerContext = new() { HttpContext = new DefaultHttpContext() } };
 
     [Theory]
-    [InlineData("XL", 3, "0901234567")]
-    [InlineData("S", 0, "0901234567")]
-    [InlineData("S", 73, "0901234567")]
-    [InlineData("S", 3, "bad-phone")]
-    public async Task InvalidWalkInNeverCreatesBooking(string size, int hours, string phone)
+    [InlineData("XL", 3, "guest@example.com")]
+    [InlineData("S", 0, "guest@example.com")]
+    [InlineData("S", 73, "guest@example.com")]
+    [InlineData("S", 3, "bad-email")]
+    [InlineData("S", 3, "0901234567")]
+    public async Task InvalidWalkInNeverCreatesBooking(string size, int hours, string email)
     {
-        Assert.IsType<BadRequestObjectResult>(await Controller.Create(new(Guid.NewGuid(), size, hours, phone)));
+        Assert.IsType<BadRequestObjectResult>(await Controller.Create(new(Guid.NewGuid(), size, hours, email)));
         bookings.VerifyNoOtherCalls(); Assert.Empty(db.Users);
     }
 
@@ -134,7 +135,7 @@ public class WalkInTests : IDisposable
     {
         var station = new Station { Id = Guid.NewGuid(), Name = "Trạm không có ô", Status = StationStatus.ACTIVE };
         db.Stations.Add(station); await db.SaveChangesAsync();
-        var bad = Assert.IsType<BadRequestObjectResult>(await Controller.Create(new(station.Id, "S", 3, "0901234567")));
+        var bad = Assert.IsType<BadRequestObjectResult>(await Controller.Create(new(station.Id, "S", 3, "guest@example.com")));
         Assert.Contains("ô tủ phù hợp", System.Text.Json.JsonSerializer.Serialize(bad.Value, new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
         Assert.Empty(db.Users); Assert.Empty(db.WalkInSessions);
         bookings.VerifyNoOtherCalls();
@@ -149,16 +150,16 @@ public class WalkInTests : IDisposable
         var existing = new Booking { Id = Guid.NewGuid(), UserId = Guid.NewGuid(), StationId = station.Id, LockerId = null, Size = LockerSize.L, Status = BookingStatus.CONFIRMED, StartAt = now.AddMinutes(-10), EndAt = now.AddHours(2), BookingCode = "BK-TEST-1" };
         db.AddRange(station, device, locker, existing);
         await db.SaveChangesAsync();
-        var bad = Assert.IsType<BadRequestObjectResult>(await Controller.Create(new(station.Id, "L", 1, "0901234567")));
+        var bad = Assert.IsType<BadRequestObjectResult>(await Controller.Create(new(station.Id, "L", 1, "guest@example.com")));
         Assert.Contains("ô tủ phù hợp", System.Text.Json.JsonSerializer.Serialize(bad.Value, new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
         Assert.Empty(db.Users); Assert.Empty(db.WalkInSessions);
         bookings.VerifyNoOtherCalls();
     }
 
-    [Theory] [InlineData("guest@example.com")] [InlineData("++++12345678")] [InlineData("1234567")]
-    public async Task WalkInRequiresARealPhoneNumber(string phone)
+    [Theory] [InlineData("0901234567")] [InlineData("++++12345678")] [InlineData("not-an-email")] [InlineData("a@guest.invalid")]
+    public async Task WalkInRequiresARealEmailAddress(string email)
     {
-        Assert.IsType<BadRequestObjectResult>(await Controller.Create(new(Guid.NewGuid(), "M", 2, phone)));
+        Assert.IsType<BadRequestObjectResult>(await Controller.Create(new(Guid.NewGuid(), "M", 2, email)));
         Assert.Empty(db.Users); bookings.VerifyNoOtherCalls();
     }
 
@@ -191,7 +192,7 @@ public class WalkInTests : IDisposable
         var jsonOpts = new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase };
 
         // 1. Create Walk-in booking & session
-        var createRes = Assert.IsType<OkObjectResult>(await realController.Create(new(station.Id, "M", 1, "0338845295")));
+        var createRes = Assert.IsType<OkObjectResult>(await realController.Create(new(station.Id, "M", 1, "guest@example.com")));
         var createJson = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(createRes.Value, jsonOpts)).RootElement;
         var sessionId = createJson.GetProperty("id").GetGuid();
         var secret = createJson.GetProperty("secret").GetString()!;
