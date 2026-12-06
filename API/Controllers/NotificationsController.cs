@@ -417,6 +417,8 @@ public class NotificationsController : ControllerBase
         if (n.NotificationType == "STORED_CONFIRM") return "CHECK_IN_STORED";
         if (n.NotificationType == "OVERDUE_START") return "OVERDUE_ALERT";
         if (n.NotificationType == "COMPLETED") return "BOOKING_COMPLETED";
+        if (n.NotificationType == "LOST_ITEM_RESOLVED" || n.Title.Contains("yêu cầu tìm đồ", StringComparison.OrdinalIgnoreCase))
+            return "LOST_ITEM_RESOLVED";
         if (n.NotificationType == "GENERIC")
         {
             if (string.Equals(n.DeepLink, "/find-station", StringComparison.OrdinalIgnoreCase))
@@ -474,6 +476,10 @@ public class NotificationsController : ControllerBase
             "ABANDON_NOTICE" => (
                 "72h unclaimed luggage notice",
                 "Your overdue luggage has been sealed/processed under our 72-hour policy. Please view your booking details and contact support."
+            ),
+            "LOST_ITEM_RESOLVED" => (
+                "Lost item report update",
+                n.Body
             ),
             "OVERDUE_SETTLED" => (
                 "Overdue surcharge settled",
