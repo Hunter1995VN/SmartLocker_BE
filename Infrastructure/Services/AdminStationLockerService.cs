@@ -543,31 +543,20 @@ public class AdminStationLockerService : IAdminStationLockerService
 
     public async Task<ApiResponse<DeviceControlResultDto>> RebootDeviceAsync(Guid stationId, Guid adminUserId)
     {
-        var station = await _db.Stations.FirstOrDefaultAsync(s => s.Id == stationId);
+        var station = await _db.Stations.AsNoTracking().FirstOrDefaultAsync(s => s.Id == stationId);
         if (station == null)
             return ApiResponse<DeviceControlResultDto>.ErrorResponse("Không tìm thấy thông tin trạm.");
 
-        var device = await _db.IoTDevices.FirstOrDefaultAsync(d => d.StationId == stationId);
+        var device = await _db.IoTDevices.AsNoTracking().FirstOrDefaultAsync(d => d.StationId == stationId);
         if (device == null)
             return ApiResponse<DeviceControlResultDto>.ErrorResponse($"Trạm '{station.Name}' chưa được cấu hình mạch phần cứng IoT (Chưa gắn vi điều khiển ESP32).");
 
         var deviceCode = device.DeviceCode;
 
-        if (_mqtt != null)
-        {
-            var published = await _mqtt.PublishRebootCommandAsync(deviceCode);
-            if (!published)
-            {
-                return ApiResponse<DeviceControlResultDto>.ErrorResponse("Không thể phát lệnh Reboot qua MQTT (broker mất kết nối).");
-            }
-        }
+        if (_mqtt == null || !await _mqtt.PublishRebootCommandAsync(deviceCode))
+            return ApiResponse<DeviceControlResultDto>.ErrorResponse("Không thể phát lệnh Reboot qua MQTT (broker mất kết nối).");
 
-        if (device != null)
-        {
-            device.ConnectivityStatus = "REBOOTING";
-            device.UpdatedAt = DateTime.UtcNow;
-            await _db.SaveChangesAsync();
-        }
+        // Rebooting is a transient UI event. Connectivity is updated from device telemetry.
 
         if (_notifications != null)
         {

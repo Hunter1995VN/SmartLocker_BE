@@ -20,6 +20,22 @@ public class SelfTestTests : IDisposable
     private readonly Mock<IMqttPublishService> mqtt = new();
     private readonly Guid stationId = Guid.NewGuid();
 
+    [Fact]
+    public async Task Reboot_dispatches_an_event_without_persisting_a_rebooting_connectivity_status()
+    {
+        await AddDevice("ONLINE", 0);
+        var notifications = new Mock<ILockerNotificationService>();
+        mqtt.Setup(x => x.PublishRebootCommandAsync(DeviceCode, null)).ReturnsAsync(true);
+        var service = new AdminStationLockerService(db, Mock.Of<IAuditLogService>(), pending,
+            notifications.Object, mqtt.Object);
+
+        var result = await service.RebootDeviceAsync(stationId, Guid.NewGuid());
+
+        Assert.True(result.Success);
+        Assert.Equal("ONLINE", await db.IoTDevices.AsNoTracking().Select(d => d.ConnectivityStatus).SingleAsync());
+        notifications.Verify(x => x.NotifyDeviceRebootingAsync(stationId, DeviceCode), Times.Once);
+    }
+
     [Theory]
     [InlineData("OFFLINE", 0)]
     [InlineData("ONLINE", 3)]
