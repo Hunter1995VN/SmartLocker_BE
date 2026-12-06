@@ -23,8 +23,8 @@ public class PayOSService : IPaymentGatewayService
         var apiKey = section["ApiKey"] ?? "";
         var checksumKey = section["ChecksumKey"] ?? "";
 
-        _returnUrl = section["ReturnUrl"] ?? "http://localhost:5173/payment/callback";
-        _cancelUrl = section["CancelUrl"] ?? "http://localhost:5173/payment/cancel";
+        _returnUrl = section["ReturnUrl"] ?? "https://www.smartlocker.id.vn/";
+        _cancelUrl = section["CancelUrl"] ?? "https://www.smartlocker.id.vn/";
 
         _client = new PayOSClient(clientId, apiKey, checksumKey);
         _logger.LogInformation("PayOS client initialized with ClientId: {ClientId}", clientId[..8] + "...");
