@@ -455,6 +455,26 @@ public class NotificationsController : ControllerBase
                 "Overdue locker alert",
                 "Your locker booking is overdue. Please settle any surcharge and retrieve your luggage soon."
             ),
+            "OVERDUE_6H" => (
+                "Overdue reminder (6h)",
+                "Your locker booking has been overdue for 6 hours. Please settle the surcharge and retrieve your luggage soon."
+            ),
+            "OVERDUE_24H" => (
+                "Overdue reminder (24h)",
+                "Your locker booking has been overdue for 24 hours and continues to accrue surcharges. Please pick up your luggage soon."
+            ),
+            "OVERDUE_48H" => (
+                "Overdue reminder (48h)",
+                "Your locker booking has been overdue for 48 hours. Please settle the overdue balance and retrieve your luggage."
+            ),
+            "OVERDUE_72H_WARNING" => (
+                "Urgent 72h overdue warning",
+                "Your locker has been overdue for over 72 hours. Per policy, staff may unseal and inventory unclaimed items. Please settle the fee immediately."
+            ),
+            "ABANDON_NOTICE" => (
+                "72h unclaimed luggage notice",
+                "Your overdue luggage has been sealed/processed under our 72-hour policy. Please view your booking details and contact support."
+            ),
             "OVERDUE_SETTLED" => (
                 "Overdue surcharge settled",
                 "Your overdue surcharge has been paid. Please retrieve your luggage within the 15-minute grace window."
