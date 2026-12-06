@@ -52,7 +52,14 @@ public class BookingExtensionTests
         var payment = db.Payments.Single(p => p.BookingId == booking.Id && p.Kind == PaymentKind.EXTENSION);
         Assert.Equal(PaymentStatus.PENDING, payment.Status);
         Assert.Equal(30000m, payment.Amount);
-        gateway.Verify(g => g.CreatePaymentLinkAsync(It.IsAny<long>(), 30000, It.IsAny<string>(), "", ""), Times.Once);
+        gateway.Verify(
+            g => g.CreatePaymentLinkAsync(
+                It.IsAny<long>(),
+                30000,
+                It.IsAny<string>(),
+                It.Is<string>(u => u.StartsWith("https://www.smartlocker.id.vn/") && u.Contains($"bookingId={booking.Id}")),
+                It.Is<string>(u => u.StartsWith("https://www.smartlocker.id.vn/") && u.Contains("paymentCancelled=1"))),
+            Times.Once);
     }
 
     [Fact]

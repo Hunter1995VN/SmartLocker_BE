@@ -9,10 +9,12 @@ using Application.Interfaces;
 using Domain.Entities;
 using Domain.Enums;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
 public class BookingService : IBookingService
 {
+    private const string DefaultFrontendBaseUrl = "https://www.smartlocker.id.vn";
     private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> _bookingLocks = new();
     private readonly ISmartLockerDbContext _context;
     private readonly IPricingService _pricingService;
@@ -24,6 +26,7 @@ public class BookingService : IBookingService
     private readonly IUserAlertService? _userAlertService;
     private readonly ILockerNotificationService? _notifications;
     private readonly ILogger<BookingService> _logger;
+    private readonly string _frontendBaseUrl;
 
     public BookingService(
         ISmartLockerDbContext context,
@@ -35,7 +38,8 @@ public class BookingService : IBookingService
         IPromotionVoucherService? promotionService = null,
         IAccessPinProtector? pinProtector = null,
         IUserAlertService? userAlertService = null,
-        ILockerNotificationService? notifications = null)
+        ILockerNotificationService? notifications = null,
+        IConfiguration? configuration = null)
     {
         _context = context;
         _pricingService = pricingService;
@@ -47,6 +51,11 @@ public class BookingService : IBookingService
         _pinProtector = pinProtector;
         _userAlertService = userAlertService;
         _notifications = notifications;
+
+        var configuredBase = configuration?["PayOS:FrontendBaseUrl"];
+        _frontendBaseUrl = string.IsNullOrWhiteSpace(configuredBase)
+            ? DefaultFrontendBaseUrl
+            : configuredBase.Trim().TrimEnd('/');
     }
 
     /// <summary>
@@ -209,8 +218,10 @@ public class BookingService : IBookingService
                 await _context.SaveChangesAsync();
 
                 // Create PayOS payment link
+                var returnUrl = $"{_frontendBaseUrl}/booking-payment?bookingId={booking.Id}";
+                var cancelUrl = $"{_frontendBaseUrl}/station-booking?stationId={booking.StationId}";
                 var paymentResult = await _paymentGateway.CreatePaymentLinkAsync(
-                    orderCode, (int)finalAmount, $"Dat tu {bookingCode}", "", "");
+                    orderCode, (int)finalAmount, $"Dat tu {bookingCode}", returnUrl, cancelUrl);
 
                 payment.PaymentLink = paymentResult.CheckoutUrl;
                 payment.GatewayTxnId = paymentResult.PaymentLinkId;
@@ -328,8 +339,22 @@ public class BookingService : IBookingService
             dto.MaxHours = policy.MaxHours;
             dto.OverdueFeePerHour = policy.OverdueFeePerHour;
             dto.GracePeriodMinutes = policy.GracePeriodMinutes;
-            if (booking.IsOverdue)
-                dto.CurrentOverdueFee = _pricingService.CalculateOverdueFee(booking, policy);
+
+            var now = DateTime.UtcNow;
+            var overdueLimit = booking.EndAt.AddMinutes(policy.GracePeriodMinutes);
+            var isOverdue = booking.IsOverdue
+                || (booking.Status == BookingStatus.STORED
+                    && !LostItemCaseStore.IsReturnBookingCode(booking.BookingCode)
+                    && now > overdueLimit);
+
+            dto.IsOverdue = isOverdue;
+            if (isOverdue)
+            {
+                dto.OverdueSince = booking.OverdueSince ?? overdueLimit;
+                var overdueMinutes = ((booking.CheckedOutAt ?? now) - booking.EndAt).TotalMinutes - policy.GracePeriodMinutes;
+                dto.OverdueHours = overdueMinutes > 0 ? (int)Math.Ceiling(overdueMinutes / 60.0) : 0;
+                dto.CurrentOverdueFee = _pricingService.CalculateNetOverdueFee(booking, policy);
+            }
         }
 
         if (dto.CanCancel)
@@ -365,6 +390,22 @@ public class BookingService : IBookingService
             .Take(pageSize)
             .ToListAsync();
 
+        var now = DateTime.UtcNow;
+        var missingPolicyStationIds = entities
+            .Where(b => b.PricingPolicy == null)
+            .Select(b => b.StationId)
+            .Distinct()
+            .ToList();
+
+        var activePolicies = missingPolicyStationIds.Count > 0
+            ? await _context.PricingPolicies
+                .Where(p => missingPolicyStationIds.Contains(p.StationId)
+                         && p.EffectiveFrom <= now
+                         && (p.EffectiveTo == null || p.EffectiveTo > now))
+                .OrderByDescending(p => p.EffectiveFrom)
+                .ToListAsync()
+            : new List<PricingPolicy>();
+
         var items = entities.Select(b =>
         {
             var basePayment = b.Payments.FirstOrDefault(p => p.Kind == PaymentKind.BASE && p.Status == PaymentStatus.PAID);
@@ -373,7 +414,30 @@ public class BookingService : IBookingService
             var holdExpiresAt = b.Status == BookingStatus.CONFIRMED ? (DateTime?)holdStart.AddMinutes(30) : null;
             var duration = Math.Max(1, Math.Round((b.EndAt - b.StartAt).TotalHours, 1));
             var isAccessOpen = b.Status == BookingStatus.STORED
-                || (b.Status == BookingStatus.CONFIRMED && DateTime.UtcNow >= b.StartAt);
+                || (b.Status == BookingStatus.CONFIRMED && now >= b.StartAt);
+
+            var policy = b.PricingPolicy
+                ?? activePolicies.FirstOrDefault(p => p.StationId == b.StationId && p.Size == b.Size);
+            var graceMinutes = policy?.GracePeriodMinutes ?? 15;
+            var overdueLimit = b.EndAt.AddMinutes(graceMinutes);
+            var isOverdue = b.IsOverdue
+                || (b.Status == BookingStatus.STORED
+                    && !LostItemCaseStore.IsReturnBookingCode(b.BookingCode)
+                    && now > overdueLimit);
+
+            DateTime? overdueSince = null;
+            int? overdueHours = null;
+            decimal? currentOverdueFee = null;
+            if (isOverdue)
+            {
+                overdueSince = b.OverdueSince ?? overdueLimit;
+                var overdueMinutes = ((b.CheckedOutAt ?? now) - b.EndAt).TotalMinutes - graceMinutes;
+                overdueHours = overdueMinutes > 0 ? (int)Math.Ceiling(overdueMinutes / 60.0) : 0;
+                if (policy != null)
+                {
+                    currentOverdueFee = _pricingService.CalculateNetOverdueFee(b, policy);
+                }
+            }
 
             return new BookingListItemDto
             {
@@ -396,10 +460,14 @@ public class BookingService : IBookingService
                     && b.AccessCredential is { IsActive: true, RevokedAt: null }
                     ? OnlineTicket.GetDisplayPin(b.AccessCredential, _pinProtector) : null,
                 BaseAmount = b.BaseAmount,
-                HourlyRate = b.PricingPolicy?.PricePerBlock,
-                MaxHours = b.PricingPolicy?.MaxHours,
-                OverdueFeePerHour = b.PricingPolicy?.OverdueFeePerHour,
-                IsOverdue = b.IsOverdue,
+                HourlyRate = policy?.PricePerBlock,
+                MaxHours = policy?.MaxHours,
+                GracePeriodMinutes = policy?.GracePeriodMinutes,
+                OverdueFeePerHour = policy?.OverdueFeePerHour,
+                IsOverdue = isOverdue,
+                OverdueSince = overdueSince,
+                OverdueHours = overdueHours,
+                CurrentOverdueFee = currentOverdueFee,
                 CanExtend = b.Status == BookingStatus.STORED,
                 CanCancel = b.Status == BookingStatus.PENDING_PAYMENT || b.Status == BookingStatus.CONFIRMED,
                 CreatedAt = b.CreatedAt
@@ -425,7 +493,10 @@ public class BookingService : IBookingService
         await semaphore.WaitAsync();
         try
         {
-            var booking = await _context.Bookings.Include(b => b.PricingPolicy).FirstOrDefaultAsync(b => b.Id == bookingId);
+            var booking = await _context.Bookings
+                .Include(b => b.PricingPolicy)
+                .Include(b => b.Payments)
+                .FirstOrDefaultAsync(b => b.Id == bookingId);
             if (booking == null) return ApiResponse<CreateBookingResponse>.ErrorResponse("Không tìm thấy đặt tủ.");
             if (booking.UserId != userId) return ApiResponse<CreateBookingResponse>.ErrorResponse("Không có quyền.");
             if (booking.Status != BookingStatus.STORED) return ApiResponse<CreateBookingResponse>.ErrorResponse("Chỉ có thể gia hạn khi đang gửi đồ (trạng thái STORED).");
@@ -497,7 +568,11 @@ public class BookingService : IBookingService
                 return ApiResponse<CreateBookingResponse>.ErrorResponse($"Tổng thời gian không được vượt quá {policy.MaxHours} giờ.");
 
             var amount = await _pricingService.CalculateExtensionPriceAsync(booking, request.NewEndAt);
-            if (booking.IsOverdue) amount += _pricingService.CalculateOverdueFee(booking, policy);
+            var isExtendOverdue = booking.IsOverdue
+                || (booking.Status == BookingStatus.STORED
+                    && !LostItemCaseStore.IsReturnBookingCode(booking.BookingCode)
+                    && DateTime.UtcNow > booking.EndAt.AddMinutes(policy.GracePeriodMinutes));
+            if (isExtendOverdue) amount += _pricingService.CalculateNetOverdueFee(booking, policy);
 
             var now = DateTime.UtcNow;
             var expiresAt = now.AddMinutes(15);
@@ -517,8 +592,10 @@ public class BookingService : IBookingService
             _context.Payments.Add(payment);
             await _context.SaveChangesAsync();
 
+            var extendReturnUrl = $"{_frontendBaseUrl}/?paymentFlow=extension&bookingId={booking.Id}";
+            var extendCancelUrl = $"{_frontendBaseUrl}/?paymentFlow=extension&paymentCancelled=1&bookingId={booking.Id}";
             var paymentResult = await _paymentGateway.CreatePaymentLinkAsync(
-                orderCode, (int)amount, $"Gia han {booking.BookingCode}", "", "");
+                orderCode, (int)amount, $"Gia han {booking.BookingCode}", extendReturnUrl, extendCancelUrl);
 
             payment.PaymentLink = paymentResult.CheckoutUrl;
             payment.GatewayTxnId = paymentResult.PaymentLinkId;
@@ -810,7 +887,10 @@ public class BookingService : IBookingService
         await semaphore.WaitAsync();
         try
         {
-            var booking = await _context.Bookings.Include(b => b.PricingPolicy).FirstOrDefaultAsync(b => b.Id == bookingId);
+            var booking = await _context.Bookings
+                .Include(b => b.PricingPolicy)
+                .Include(b => b.Payments)
+                .FirstOrDefaultAsync(b => b.Id == bookingId);
             if (booking == null || booking.UserId != userId)
                 return ApiResponse<CreateBookingResponse>.ErrorResponse("Không tìm thấy đơn hoặc không có quyền.");
             if (booking.Status != BookingStatus.STORED)
@@ -820,20 +900,48 @@ public class BookingService : IBookingService
             var pending = await _context.Payments.Where(p => p.BookingId == bookingId && p.Kind == PaymentKind.OVERDUE && p.Status == PaymentStatus.PENDING)
                 .OrderByDescending(p => p.CreatedAt).FirstOrDefaultAsync();
             if (pending != null && long.TryParse(pending.OrderCode, out var pendingCode))
+            {
                 await _paymentService.SyncPaymentStatusAsync(pendingCode);
-            var paid = await _context.Payments.Where(p => p.BookingId == bookingId && p.Kind == PaymentKind.OVERDUE && p.Status == PaymentStatus.PAID)
-                .SumAsync(p => p.Amount);
-            var amount = Math.Max(0, _pricingService.CalculateOverdueFee(booking, policy) - paid);
+                booking = await _context.Bookings
+                    .Include(b => b.PricingPolicy)
+                    .Include(b => b.Payments)
+                    .FirstOrDefaultAsync(b => b.Id == bookingId) ?? booking;
+            }
+            var amount = _pricingService.CalculateNetOverdueFee(booking, policy);
             if (amount <= 0) return ApiResponse<CreateBookingResponse>.ErrorResponse("Không còn phụ phí cần thanh toán. Vui lòng xác thực lại để lấy đồ.");
             if (amount != decimal.Truncate(amount) || amount > int.MaxValue)
                 return ApiResponse<CreateBookingResponse>.ErrorResponse("Số tiền không phù hợp định dạng VND của cổng thanh toán.");
             if (pending?.Status == PaymentStatus.PENDING)
             {
-                if (pending.Amount == amount && pending.CreatedAt >= DateTime.UtcNow.AddMinutes(-15) && !string.IsNullOrEmpty(pending.PaymentLink))
+                string? cachedQr = null;
+                string? cachedAccNum = null;
+                string? cachedAccName = null;
+                string? cachedBin = null;
+                if (!string.IsNullOrEmpty(pending.WebhookPayload))
+                {
+                    try
+                    {
+                        var cachedJson = System.Text.Json.JsonDocument.Parse(pending.WebhookPayload).RootElement;
+                        if (cachedJson.TryGetProperty("QrCode", out var qrEl)) cachedQr = qrEl.GetString();
+                        if (cachedJson.TryGetProperty("AccountNumber", out var anEl)) cachedAccNum = anEl.GetString();
+                        if (cachedJson.TryGetProperty("AccountName", out var anmEl)) cachedAccName = anmEl.GetString();
+                        if (cachedJson.TryGetProperty("Bin", out var binEl)) cachedBin = binEl.GetString();
+                    }
+                    catch { /* ignore malformed payload */ }
+                }
+
+                if (pending.Amount == amount
+                    && pending.CreatedAt >= DateTime.UtcNow.AddMinutes(-15)
+                    && !string.IsNullOrEmpty(pending.PaymentLink)
+                    && !string.IsNullOrEmpty(cachedQr))
                     return ApiResponse<CreateBookingResponse>.SuccessResponse(new() {
                         BookingId = booking.Id, BookingCode = booking.BookingCode, Amount = amount,
                         PaymentUrl = pending.PaymentLink, OrderCode = long.Parse(pending.OrderCode),
-                        PaymentExpiresAt = pending.ExpiresAt ?? pending.CreatedAt.AddMinutes(15)
+                        PaymentExpiresAt = pending.ExpiresAt ?? pending.CreatedAt.AddMinutes(15),
+                        QrCode = cachedQr,
+                        AccountNumber = cachedAccNum,
+                        AccountName = cachedAccName,
+                        Bin = cachedBin
                     }, "Tiếp tục giao dịch phụ phí đang chờ.");
                 if (long.TryParse(pending.OrderCode, out var oldCode) && !await _paymentGateway.CancelPaymentLinkAsync(oldCode, "Overdue amount updated"))
                     return ApiResponse<CreateBookingResponse>.ErrorResponse("Chưa thay thế được giao dịch cũ. Vui lòng kiểm tra lại thanh toán trước khi tiếp tục.");
@@ -845,8 +953,17 @@ public class BookingService : IBookingService
             var payment = new Payment { BookingId = bookingId, Kind = PaymentKind.OVERDUE, Status = PaymentStatus.PENDING,
                 Amount = amount, OrderCode = orderCode.ToString(), Gateway = "PAYOS", ExpiresAt = now.AddMinutes(15) };
             _context.Payments.Add(payment); await _context.SaveChangesAsync();
-            var link = await _paymentGateway.CreatePaymentLinkAsync(orderCode, (int)amount, $"Qua han {booking.BookingCode}", "", "");
+            var overdueReturnUrl = $"{_frontendBaseUrl}/?paymentFlow=overdue&bookingId={booking.Id}";
+            var overdueCancelUrl = $"{_frontendBaseUrl}/?paymentFlow=overdue&paymentCancelled=1&bookingId={booking.Id}";
+            var link = await _paymentGateway.CreatePaymentLinkAsync(orderCode, (int)amount, $"Qua han {booking.BookingCode}", overdueReturnUrl, overdueCancelUrl);
             payment.PaymentLink = link.CheckoutUrl; payment.GatewayTxnId = link.PaymentLinkId;
+            payment.WebhookPayload = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                link.QrCode,
+                link.AccountNumber,
+                link.AccountName,
+                link.Bin
+            });
             await _context.SaveChangesAsync();
             return ApiResponse<CreateBookingResponse>.SuccessResponse(new() {
                 BookingId = bookingId, BookingCode = booking.BookingCode, Amount = amount, OrderCode = orderCode,

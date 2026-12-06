@@ -89,7 +89,71 @@ public class OverdueFeeTests
         var payment = db.Payments.Single(p => p.BookingId == booking.Id && p.Kind == PaymentKind.OVERDUE);
         Assert.Equal(PaymentStatus.PENDING, payment.Status);
         Assert.Equal(60000m, payment.Amount);
-        gateway.Verify(g => g.CreatePaymentLinkAsync(It.IsAny<long>(), 60000, It.IsAny<string>(), "", ""), Times.Once);
+        gateway.Verify(
+            g => g.CreatePaymentLinkAsync(
+                It.IsAny<long>(),
+                60000,
+                It.IsAny<string>(),
+                It.Is<string>(u => u == $"https://www.smartlocker.id.vn/?paymentFlow=overdue&bookingId={booking.Id}"),
+                It.Is<string>(u => u == $"https://www.smartlocker.id.vn/?paymentFlow=overdue&paymentCancelled=1&bookingId={booking.Id}")),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task GetUserBookingsAsync_PopulatesCurrentOverdueFeeAndHours_MatchingPayOverdueAmount()
+    {
+        using var db = TestFixture.CreateDb();
+        var user = await TestFixture.SeedUserAsync(db);
+        var (station, _, lockers, policies) = await TestFixture.SeedStationAsync(db);
+        var policyS = policies.Single(p => p.Size == LockerSize.S);
+        policyS.PricePerBlock = 10000m;
+        policyS.OverdueFeePerHour = 15000m; // Size S: 15,000 VND/h
+        policyS.GracePeriodMinutes = 15;
+        await db.SaveChangesAsync();
+
+        // Simulate BK-20261205-1547: 25h35m past EndAt -> 25h20m past 15m grace -> 26 hours * 15,000 = 390,000 VND
+        var endAt = DateTime.UtcNow.AddHours(-25).AddMinutes(-35);
+        var booking = new Booking
+        {
+            Id = Guid.NewGuid(),
+            BookingCode = "BK-20261205-1547",
+            UserId = user.Id,
+            StationId = station.Id,
+            LockerId = lockers.First().Id,
+            PricingPolicyId = policyS.Id,
+            Size = LockerSize.S,
+            Status = BookingStatus.STORED,
+            IsOverdue = true,
+            OverdueSince = endAt.AddMinutes(15),
+            StartAt = endAt.AddHours(-1),
+            EndAt = endAt,
+            CheckedInAt = endAt.AddHours(-1),
+            BaseAmount = 10000m,
+            CreatedAt = endAt.AddHours(-1),
+            UpdatedAt = DateTime.UtcNow
+        };
+        db.Bookings.Add(booking);
+        await db.SaveChangesAsync();
+
+        var gateway = TestFixture.CreateMockGateway();
+        var service = TestFixture.CreateBookingService(db, gatewayMock: gateway);
+
+        var listRes = await service.GetUserBookingsAsync(user.Id, null, 1, 20);
+        Assert.True(listRes.Success);
+        var item = Assert.Single(listRes.Data!.Items);
+        Assert.True(item.IsOverdue);
+        Assert.Equal(26, item.OverdueHours);
+        Assert.Equal(15, item.GracePeriodMinutes);
+        Assert.Equal(15000m, item.OverdueFeePerHour);
+        Assert.Equal(390000m, item.CurrentOverdueFee);
+
+        var detailRes = await service.GetBookingByIdAsync(user.Id, booking.Id);
+        Assert.True(detailRes.Success);
+        Assert.Equal(390000m, detailRes.Data!.CurrentOverdueFee);
+
+        var payRes = await service.PayOverdueFeeAsync(user.Id, booking.Id);
+        Assert.True(payRes.Success);
+        Assert.Equal(item.CurrentOverdueFee, payRes.Data!.Amount);
     }
 
     [Fact]
