@@ -145,6 +145,18 @@ public class SupportTests : IDisposable
         Assert.Empty(db.LostItemReports); Assert.Empty(db.SecurityIncidents);
     }
 
+    [Fact]
+    public async Task ValidPngLostPhotoCreatesReportAndIncident()
+    {
+        // Minimal valid 1x1 transparent PNG
+        const string validPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        var res = await controller.ReportLost(booking.Id, new("AirPods", validPng));
+        Assert.IsType<OkObjectResult>(res);
+        var report = Assert.Single(db.LostItemReports);
+        Assert.Equal(validPng, report.Photo);
+        Assert.Single(db.SecurityIncidents);
+    }
+
     [Theory] [InlineData("plain text")] [InlineData("++++12345678")]
     public void InvalidPhoneOrContactIsRejected(string contact)
     {
