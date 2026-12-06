@@ -420,7 +420,9 @@ public class BookingEmailNotificationsAndHoldTests : IDisposable
         var notifs = await db.Notifications.Where(n => n.UserId == guestId).ToListAsync();
         Assert.Single(notifs);
         Assert.Equal("PUSH", notifs[0].Channel);
-        Assert.Equal("BOOKING_HOLD_15M", notifs[0].NotificationType);
+        // chk_Notif_Type does not allow BOOKING_HOLD_15M: it is stored as GENERIC and shown as a hold notice.
+        Assert.Equal("GENERIC", notifs[0].NotificationType);
+        Assert.Equal("BOOKING_HOLD_15M", API.Controllers.NotificationsController.ResolveDisplayNotificationType(notifs[0]));
     }
 
     [Fact]

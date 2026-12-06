@@ -400,7 +400,7 @@ public class NotificationsController : ControllerBase
         };
     }
 
-    private static string ResolveDisplayNotificationType(Notification n)
+    public static string ResolveDisplayNotificationType(Notification n)
     {
         var adminType = AdminNotificationSyncService.ResolveDisplayType(n);
         if (adminType != null) return adminType;
@@ -429,6 +429,8 @@ public class NotificationsController : ControllerBase
                     return "PROMO_VOUCHER_NEW";
                 return "WELCOME_SYSTEM";
             }
+            if (n.Title.Contains("Giữ chỗ tủ 15 phút", StringComparison.OrdinalIgnoreCase))
+                return "BOOKING_HOLD_15M";
             if (n.Title.Contains("Gia hạn", StringComparison.OrdinalIgnoreCase))
                 return "BOOKING_EXTENDED";
             if (n.Title.Contains("phụ phí quá hạn", StringComparison.OrdinalIgnoreCase))
@@ -488,6 +490,10 @@ public class NotificationsController : ControllerBase
             "BOOKING_CONFIRMED" => (
                 "Booking confirmed",
                 "Your locker reservation is confirmed. Your QR code & PIN are ready to unlock."
+            ),
+            "BOOKING_HOLD_15M" => (
+                "15-minute locker hold",
+                "Your locker is held for 15 minutes. Complete the payment to confirm your booking."
             ),
             "BOOKING_EXTENDED" => (
                 "Booking extended",

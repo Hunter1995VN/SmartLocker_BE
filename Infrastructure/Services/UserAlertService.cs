@@ -48,6 +48,7 @@ public class UserAlertService : IUserAlertService
         string? deepLink = null,
         CancellationToken ct = default)
     {
+        var pending = new List<Notification>();
         try
         {
             var user = await _db.Users.AsNoTracking()
@@ -66,7 +67,7 @@ public class UserAlertService : IUserAlertService
             // 1. In-App Notification (luôn lưu cho Security/Overdue hoặc khi EnableWebPush = true)
             if (category == UserAlertCategory.Security || category == UserAlertCategory.OverduePenalty || prefs.EnableWebPush)
             {
-                _db.Notifications.Add(new Notification
+                AddTracked(pending, new Notification
                 {
                     Id = Guid.NewGuid(),
                     UserId = userId,
@@ -90,7 +91,7 @@ public class UserAlertService : IUserAlertService
             {
                 var (emailSent, emailErr) = await TrySendEmailAsync(
                     user.Email!, user.FullName, titleEn, bodyEn, deepLink, notificationType, category, isEn: true, ct);
-                _db.Notifications.Add(new Notification
+                AddTracked(pending, new Notification
                 {
                     Id = Guid.NewGuid(),
                     UserId = userId,
@@ -117,23 +118,57 @@ public class UserAlertService : IUserAlertService
         }
         catch (Exception ex)
         {
+            DetachUnsaved(pending);
             _logger.LogError(ex, "Lỗi gửi thông báo cho user {UserId} ({Type})", userId, notificationType);
         }
     }
 
-    private static string ToDbNotificationType(string notificationType) => notificationType switch
+    /// <summary>
+    /// Các giá trị NotificationType mà ràng buộc CHECK chk_Notif_Type trên bảng Notifications cho phép.
+    /// Lưu một giá trị khác làm SaveChanges thất bại; lỗi bị nuốt nên thông báo (chuông + bản ghi email) bị mất.
+    /// Các loại mở rộng (BOOKING_EXTENDED, BOOKING_CANCELLED, BOOKING_EXPIRED, BOOKING_HOLD_15M...) được lưu là GENERIC;
+    /// loại hiển thị được suy ra lại ở NotificationsController.ResolveDisplayNotificationType dựa trên tiêu đề.
+    /// </summary>
+    public static readonly IReadOnlySet<string> DbAllowedNotificationTypes = new HashSet<string>(StringComparer.Ordinal)
     {
-        "BOOKING_HOLD_15M" or "BOOKING_CONFIRMED" or "CHECKIN_REMINDER" or "STORED_CONFIRM" or "EXPIRY_WARNING"
-            or "BOOKING_EXTENDED" or "BOOKING_CANCELLED" or "BOOKING_EXPIRED"
-            or "OVERDUE_START" or "OVERDUE_6H" or "OVERDUE_24H" or "OVERDUE_48H"
-            or "OVERDUE_72H_WARNING" or "ABANDON_NOTICE" or "COMPLETED"
-            or "INCIDENT_ALERT" or "GENERIC" => notificationType,
-        "CHECK_IN_STORED" => "STORED_CONFIRM",
-        "OVERDUE_ALERT" => "OVERDUE_START",
-        "BOOKING_COMPLETED" => "COMPLETED",
-        "SECURITY_PASSWORD_CHANGED" or "SECURITY_PASSWORD_RESET" => "INCIDENT_ALERT",
-        _ => "GENERIC"
+        "GENERIC", "INCIDENT_ALERT", "COMPLETED", "ABANDON_NOTICE", "OVERDUE_72H_WARNING",
+        "OVERDUE_48H", "OVERDUE_24H", "OVERDUE_6H", "OVERDUE_START", "EXPIRY_WARNING",
+        "STORED_CONFIRM", "CHECKIN_REMINDER", "BOOKING_CONFIRMED"
     };
+
+    public static string ToDbNotificationType(string notificationType)
+    {
+        var mapped = notificationType switch
+        {
+            "CHECK_IN_STORED" => "STORED_CONFIRM",
+            "OVERDUE_ALERT" => "OVERDUE_START",
+            "BOOKING_COMPLETED" => "COMPLETED",
+            "SECURITY_PASSWORD_CHANGED" or "SECURITY_PASSWORD_RESET" => "INCIDENT_ALERT",
+            _ => notificationType
+        };
+        return DbAllowedNotificationTypes.Contains(mapped) ? mapped : "GENERIC";
+    }
+
+    /// <summary>Thêm thông báo vào context và ghi nhớ để gỡ ra nếu lần lưu này thất bại.</summary>
+    private void AddTracked(List<Notification> added, Notification notification)
+    {
+        added.Add(notification);
+        _db.Notifications.Add(notification);
+    }
+
+    /// <summary>
+    /// Gỡ các thông báo chưa lưu được khỏi change tracker, để chúng không làm hỏng
+    /// các lần SaveChanges sau trong cùng request (ví dụ bước lưu thanh toán).
+    /// </summary>
+    private void DetachUnsaved(List<Notification> added)
+    {
+        if (_db is not DbContext ctx) return;
+        foreach (var n in added)
+        {
+            var entry = ctx.Entry(n);
+            if (entry.State == EntityState.Added) entry.State = EntityState.Detached;
+        }
+    }
 
     private async Task<NotificationPreferenceDto> LoadPreferencesAsync(Guid userId, CancellationToken ct)
     {
@@ -344,6 +379,7 @@ public class UserAlertService : IUserAlertService
     public async Task SendExtensionReceiptAsync(ExtensionReceipt r, CancellationToken ct = default)
     {
         if (!ExtensionReceiptsInFlight.TryAdd(r.PaymentId, 0)) return;
+        var pending = new List<Notification>();
         try
         {
             var marker = $"#{r.OrderCode}";
@@ -377,7 +413,7 @@ public class UserAlertService : IUserAlertService
             // 1. Thông báo trong ứng dụng (chuông thông báo)
             if (prefs.EnableWebPush)
             {
-                _db.Notifications.Add(new Notification
+                AddTracked(pending, new Notification
                 {
                     Id = Guid.NewGuid(), UserId = r.UserId, BookingId = r.BookingId,
                     Channel = "PUSH", Status = "SENT", NotificationType = "GENERIC",
@@ -414,7 +450,7 @@ public class UserAlertService : IUserAlertService
                     }
                 }
 
-                _db.Notifications.Add(new Notification
+                AddTracked(pending, new Notification
                 {
                     Id = Guid.NewGuid(), UserId = r.UserId, BookingId = r.BookingId,
                     Channel = "EMAIL", Status = sent ? "SENT" : "FAILED", NotificationType = "GENERIC",
@@ -433,6 +469,7 @@ public class UserAlertService : IUserAlertService
         }
         catch (Exception ex)
         {
+            DetachUnsaved(pending);
             _logger.LogError(ex, "Lỗi gửi biên nhận gia hạn cho đơn {BookingId} ({OrderCode})", r.BookingId, r.OrderCode);
         }
         finally
