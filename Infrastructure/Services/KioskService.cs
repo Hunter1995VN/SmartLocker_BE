@@ -100,7 +100,8 @@ public class KioskService : IKioskService
                 var (isValid, ticket, _) = _offlineTicketService.VerifyHmacToken(payload);
                 if (isValid && ticket != null && ticket.StationId == stationId)
                 {
-                    return await query.FirstOrDefaultAsync(b => b.Id == ticket.BookingId);
+                    return await query.FirstOrDefaultAsync(b => b.Id == ticket.BookingId
+                        && (b.AccessCredential!.OfflinePayload == payload || b.AccessCredential.QrPayload == payload));
                 }
             }
             return null;
@@ -562,64 +563,24 @@ public class KioskService : IKioskService
     /// <summary>
     /// UC-T13: Lấy hành lý ở chế độ ngoại tuyến khi mất Internet (Offline Mode)
     /// </summary>
-    public async Task<ApiResponse<KioskCheckOutResponse>> OfflineCheckOutAsync(KioskCheckOutRequest request)
+    public Task<ApiResponse<KioskCheckOutResponse>> OfflineCheckOutAsync(KioskCheckOutRequest request)
     {
-        if (string.IsNullOrWhiteSpace(request.Payload))
-            return ApiResponse<KioskCheckOutResponse>.ErrorResponse("Mã vé ngoại tuyến không hợp lệ.");
+        if (request.StationId == Guid.Empty || string.IsNullOrWhiteSpace(request.Payload) || _offlineTicketService == null)
+            return Task.FromResult(ApiResponse<KioskCheckOutResponse>.ErrorResponse("Mã vé ngoại tuyến hoặc trạm không hợp lệ."));
 
-        if (_offlineTicketService == null)
-            return ApiResponse<KioskCheckOutResponse>.ErrorResponse("Dịch vụ xác thực vé ngoại tuyến không khả dụng.");
+        var payload = request.Payload.Trim();
+        var (isValid, ticket, error) = _offlineTicketService.VerifyHmacToken(payload);
+        if (!isValid || ticket == null || ticket.ExpiresAt <= DateTime.UtcNow)
+            return Task.FromResult(ApiResponse<KioskCheckOutResponse>.ErrorResponse(error ?? "Vé ngoại tuyến không hợp lệ hoặc đã hết hạn."));
+        if (ticket.StationId != request.StationId)
+            return Task.FromResult(ApiResponse<KioskCheckOutResponse>.ErrorResponse("Vé mở khóa ngoại tuyến này thuộc về trạm khác."));
 
-        var (isValid, ticket, error) = _offlineTicketService.VerifyHmacToken(request.Payload.Trim());
-        if (!isValid || ticket == null)
-            return ApiResponse<KioskCheckOutResponse>.ErrorResponse(error ?? "Chữ ký mật mã HMAC-SHA256 của vé ngoại tuyến không hợp lệ.");
-
-        if (request.StationId != Guid.Empty && ticket.StationId != request.StationId)
-            return ApiResponse<KioskCheckOutResponse>.ErrorResponse("Vé mở khóa ngoại tuyến này thuộc về trạm khác.");
-
-        if (ticket.ExpiresAt < DateTime.UtcNow)
-            return ApiResponse<KioskCheckOutResponse>.ErrorResponse("Vé mở khóa ngoại tuyến đã hết hạn hiệu lực.");
-
-        // Phát lệnh mở chốt Solenoid trực tiếp qua MQTT cục bộ
-        if (ticket.LockerId.HasValue && !string.IsNullOrEmpty(ticket.LockerCode))
+        return CheckOutAsync(new KioskCheckOutRequest
         {
-            var device = await _context.IoTDevices.FirstOrDefaultAsync(d => d.StationId == ticket.StationId);
-            var deviceCode = device?.DeviceCode ?? "SIM-MQTT-001";
-            await _mqttPublishService.PublishUnlockCommandAsync(deviceCode, ticket.LockerId.Value, ticket.LockerCode);
-        }
-
-        // Cập nhật trạng thái booking và hộc tủ nếu có thể
-        try
-        {
-            var booking = await _context.Bookings.Include(b => b.Locker).FirstOrDefaultAsync(b => b.Id == ticket.BookingId);
-            if (booking != null)
-            {
-                booking.Status = BookingStatus.COMPLETED;
-                booking.CheckedOutAt = DateTime.UtcNow;
-                if (booking.Locker != null)
-                {
-                    booking.Locker.BusinessStatus = LockerBusinessStatus.AVAILABLE;
-                    booking.Locker.UpdatedAt = DateTime.UtcNow;
-                }
-                await _context.SaveChangesAsync();
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Không thể cập nhật CSDL trong chế độ offline (sẽ đồng bộ sau).");
-        }
-
-        return ApiResponse<KioskCheckOutResponse>.SuccessResponse(new KioskCheckOutResponse
-        {
-            BookingId = ticket.BookingId,
-            BookingCode = ticket.BookingCode,
-            LockerId = ticket.LockerId,
-            LockerCode = ticket.LockerCode,
-            LockerSize = ticket.LockerSize,
-            DoorState = "OPEN",
-            IsOverdue = false,
-            OverdueFee = 0,
-            Message = $"[XÁC THỰC NGOẠI TUYẾN THÀNH CÔNG] Chữ ký số HMAC-SHA256 hợp lệ. Ô tủ {ticket.LockerCode} (Size {ticket.LockerSize}) đã mở chốt cơ học."
+            StationId = request.StationId,
+            CredentialType = "QR",
+            Payload = payload,
+            SessionToken = request.SessionToken
         });
     }
 }

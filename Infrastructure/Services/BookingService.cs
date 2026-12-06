@@ -921,7 +921,8 @@ public class BookingService : IBookingService
                 {
                     try
                     {
-                        var cachedJson = System.Text.Json.JsonDocument.Parse(pending.WebhookPayload).RootElement;
+                        using var document = System.Text.Json.JsonDocument.Parse(pending.WebhookPayload);
+                        var cachedJson = document.RootElement;
                         if (cachedJson.TryGetProperty("QrCode", out var qrEl)) cachedQr = qrEl.GetString();
                         if (cachedJson.TryGetProperty("AccountNumber", out var anEl)) cachedAccNum = anEl.GetString();
                         if (cachedJson.TryGetProperty("AccountName", out var anmEl)) cachedAccName = anmEl.GetString();
@@ -931,19 +932,22 @@ public class BookingService : IBookingService
                 }
 
                 if (pending.Amount == amount
-                    && pending.CreatedAt >= DateTime.UtcNow.AddMinutes(-15)
+                    && (pending.ExpiresAt ?? pending.CreatedAt.AddMinutes(15)) > DateTime.UtcNow
                     && !string.IsNullOrEmpty(pending.PaymentLink)
-                    && !string.IsNullOrEmpty(cachedQr))
+                    && long.TryParse(pending.OrderCode, out var existingOrderCode))
                     return ApiResponse<CreateBookingResponse>.SuccessResponse(new() {
                         BookingId = booking.Id, BookingCode = booking.BookingCode, Amount = amount,
-                        PaymentUrl = pending.PaymentLink, OrderCode = long.Parse(pending.OrderCode),
+                        PaymentUrl = pending.PaymentLink, OrderCode = existingOrderCode,
                         PaymentExpiresAt = pending.ExpiresAt ?? pending.CreatedAt.AddMinutes(15),
                         QrCode = cachedQr,
                         AccountNumber = cachedAccNum,
                         AccountName = cachedAccName,
                         Bin = cachedBin
                     }, "Tiếp tục giao dịch phụ phí đang chờ.");
-                if (long.TryParse(pending.OrderCode, out var oldCode) && !await _paymentGateway.CancelPaymentLinkAsync(oldCode, "Overdue amount updated"))
+                // A legacy row without gateway details never exposed a checkout link to the customer.
+                if ((!string.IsNullOrEmpty(pending.PaymentLink) || !string.IsNullOrEmpty(pending.GatewayTxnId))
+                    && (!long.TryParse(pending.OrderCode, out var oldCode)
+                        || !await _paymentGateway.CancelPaymentLinkAsync(oldCode, "Overdue amount updated")))
                     return ApiResponse<CreateBookingResponse>.ErrorResponse("Chưa thay thế được giao dịch cũ. Vui lòng kiểm tra lại thanh toán trước khi tiếp tục.");
                 pending.Status = PaymentStatus.EXPIRED;
                 await _context.SaveChangesAsync();
@@ -952,7 +956,6 @@ public class BookingService : IBookingService
             var orderCode = long.Parse(now.ToString("yyMMddHHmm") + System.Security.Cryptography.RandomNumberGenerator.GetInt32(1000, 10000));
             var payment = new Payment { BookingId = bookingId, Kind = PaymentKind.OVERDUE, Status = PaymentStatus.PENDING,
                 Amount = amount, OrderCode = orderCode.ToString(), Gateway = "PAYOS", ExpiresAt = now.AddMinutes(15) };
-            _context.Payments.Add(payment); await _context.SaveChangesAsync();
             var overdueReturnUrl = $"{_frontendBaseUrl}/?paymentFlow=overdue&bookingId={booking.Id}";
             var overdueCancelUrl = $"{_frontendBaseUrl}/?paymentFlow=overdue&paymentCancelled=1&bookingId={booking.Id}";
             var link = await _paymentGateway.CreatePaymentLinkAsync(orderCode, (int)amount, $"Qua han {booking.BookingCode}", overdueReturnUrl, overdueCancelUrl);
@@ -964,6 +967,7 @@ public class BookingService : IBookingService
                 link.AccountName,
                 link.Bin
             });
+            _context.Payments.Add(payment);
             await _context.SaveChangesAsync();
             return ApiResponse<CreateBookingResponse>.SuccessResponse(new() {
                 BookingId = bookingId, BookingCode = booking.BookingCode, Amount = amount, OrderCode = orderCode,

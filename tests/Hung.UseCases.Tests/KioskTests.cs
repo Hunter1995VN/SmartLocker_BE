@@ -61,6 +61,59 @@ public class KioskTests : IDisposable
     private AdminStationLockerService SwapService =>
         new(db, Mock.Of<IAuditLogService>(), new PendingSelfTests(), notifications.Object, mqtt.Object);
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SignedPickupUsesCurrentLockerAndWaitsForSensor(bool mqttAccepted)
+    {
+        const string payload = "stored.signed.ticket";
+        var oldLockerId = locker.Id;
+        var spare = AddSpare("M-01", LockerSize.M);
+        spare.BusinessStatus = LockerBusinessStatus.OCCUPIED;
+        booking.Status = BookingStatus.STORED;
+        booking.Locker = spare;
+        booking.AccessCredential!.OfflinePayload = payload;
+        await db.SaveChangesAsync();
+
+        var offline = new Mock<IOfflineTicketService>();
+        offline.Setup(service => service.VerifyHmacToken(payload)).Returns((true, new ParsedOfflineTicket
+        {
+            BookingId = booking.Id,
+            StationId = booking.StationId,
+            LockerId = oldLockerId,
+            LockerCode = locker.LockerCode,
+            ExpiresAt = DateTime.UtcNow.AddHours(1)
+        }, null));
+        mqtt.Setup(publisher => publisher.PublishUnlockCommandAsync("TEST-DEVICE", spare.Id, spare.LockerCode,
+            It.IsAny<string?>(), It.IsAny<int>())).ReturnsAsync(mqttAccepted);
+        var service = new KioskService(db, mqtt.Object, notifications.Object, pricing.Object,
+            NullLogger<KioskService>.Instance, offlineTicketService: offline.Object);
+
+        var result = await service.OfflineCheckOutAsync(new KioskCheckOutRequest
+        {
+            StationId = booking.StationId,
+            CredentialType = "QR",
+            Payload = payload
+        });
+
+        Assert.Equal(mqttAccepted, result.Success);
+        if (mqttAccepted)
+        {
+            Assert.Equal(spare.Id, result.Data!.LockerId);
+            Assert.Equal("CLOSED", result.Data.DoorState);
+            Assert.NotNull(result.Data.SessionToken);
+        }
+        else
+        {
+            Assert.Null(booking.CheckedOutAt);
+        }
+        Assert.Equal(BookingStatus.STORED, booking.Status);
+        Assert.Equal(LockerBusinessStatus.OCCUPIED, spare.BusinessStatus);
+        mqtt.Verify(publisher => publisher.PublishUnlockCommandAsync("TEST-DEVICE", spare.Id, spare.LockerCode,
+            It.IsAny<string?>(), It.IsAny<int>()), Times.Once);
+        mqtt.VerifyNoOtherCalls();
+    }
+
     [Fact]
     public async Task SpareSwapShowsOnlySameSizeWhileOneIsAvailable()
     {
