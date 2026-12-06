@@ -161,8 +161,8 @@ public class TravelerSupportController(
             || booking.CheckedOutAt == null || booking.CheckedOutAt < DateTime.UtcNow.AddDays(-7)
             || string.IsNullOrWhiteSpace(request.Description) || request.Description.Length > 2000)
             return BadRequest(new { message = "Báo quên đồ trong vòng 7 ngày sau lấy đồ, mô tả tối đa 2000 ký tự." });
-        if (request.Photo != null && !SupportInput.IsJpeg(request.Photo, 500000))
-            return BadRequest(new { message = "Ảnh minh họa phải là JPEG, tối đa 500 KB." });
+        if (request.Photo != null && !SupportInput.IsSupportedImage(request.Photo, 500000))
+            return BadRequest(new { message = "Ảnh minh họa phải là JPG hoặc PNG, tối đa 500 KB." });
         if (await db.LostItemReports.AnyAsync(x => x.BookingId == bookingId && (x.Status == "OPEN" || x.Status == "FOUND")))
             return Conflict(new { message = "Đã có yêu cầu tìm đồ đang chờ xử lý hoặc bàn giao." });
         var report = new LostItemReport { Id = Guid.NewGuid(), BookingId = bookingId,
