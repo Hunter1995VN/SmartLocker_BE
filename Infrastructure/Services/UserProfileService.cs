@@ -47,7 +47,8 @@ public class UserProfileService : IUserProfileService
             .Include(b => b.Station)
             .Include(b => b.Locker)
             .Include(b => b.PricingPolicy)
-            .Where(b => b.UserId == userId && b.Status == BookingStatus.STORED)
+            .Include(b => b.Payments)
+            .Where(b => b.UserId == userId && b.Status == BookingStatus.STORED && !b.BookingCode.StartsWith("LFR-"))
             .ToListAsync(ct);
 
         var now = DateTime.UtcNow;
@@ -79,7 +80,7 @@ public class UserProfileService : IUserProfileService
                 decimal fee = 0;
                 if (policy != null)
                 {
-                    fee = _pricingService.CalculateOverdueFee(booking, policy);
+                    fee = _pricingService.CalculateNetOverdueFee(booking, policy);
                 }
                 else
                 {
