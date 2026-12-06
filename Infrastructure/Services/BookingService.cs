@@ -913,11 +913,35 @@ public class BookingService : IBookingService
                 return ApiResponse<CreateBookingResponse>.ErrorResponse("Số tiền không phù hợp định dạng VND của cổng thanh toán.");
             if (pending?.Status == PaymentStatus.PENDING)
             {
-                if (pending.Amount == amount && pending.CreatedAt >= DateTime.UtcNow.AddMinutes(-15) && !string.IsNullOrEmpty(pending.PaymentLink))
+                string? cachedQr = null;
+                string? cachedAccNum = null;
+                string? cachedAccName = null;
+                string? cachedBin = null;
+                if (!string.IsNullOrEmpty(pending.WebhookPayload))
+                {
+                    try
+                    {
+                        var cachedJson = System.Text.Json.JsonDocument.Parse(pending.WebhookPayload).RootElement;
+                        if (cachedJson.TryGetProperty("QrCode", out var qrEl)) cachedQr = qrEl.GetString();
+                        if (cachedJson.TryGetProperty("AccountNumber", out var anEl)) cachedAccNum = anEl.GetString();
+                        if (cachedJson.TryGetProperty("AccountName", out var anmEl)) cachedAccName = anmEl.GetString();
+                        if (cachedJson.TryGetProperty("Bin", out var binEl)) cachedBin = binEl.GetString();
+                    }
+                    catch { /* ignore malformed payload */ }
+                }
+
+                if (pending.Amount == amount
+                    && pending.CreatedAt >= DateTime.UtcNow.AddMinutes(-15)
+                    && !string.IsNullOrEmpty(pending.PaymentLink)
+                    && !string.IsNullOrEmpty(cachedQr))
                     return ApiResponse<CreateBookingResponse>.SuccessResponse(new() {
                         BookingId = booking.Id, BookingCode = booking.BookingCode, Amount = amount,
                         PaymentUrl = pending.PaymentLink, OrderCode = long.Parse(pending.OrderCode),
-                        PaymentExpiresAt = pending.ExpiresAt ?? pending.CreatedAt.AddMinutes(15)
+                        PaymentExpiresAt = pending.ExpiresAt ?? pending.CreatedAt.AddMinutes(15),
+                        QrCode = cachedQr,
+                        AccountNumber = cachedAccNum,
+                        AccountName = cachedAccName,
+                        Bin = cachedBin
                     }, "Tiếp tục giao dịch phụ phí đang chờ.");
                 if (long.TryParse(pending.OrderCode, out var oldCode) && !await _paymentGateway.CancelPaymentLinkAsync(oldCode, "Overdue amount updated"))
                     return ApiResponse<CreateBookingResponse>.ErrorResponse("Chưa thay thế được giao dịch cũ. Vui lòng kiểm tra lại thanh toán trước khi tiếp tục.");
@@ -933,6 +957,13 @@ public class BookingService : IBookingService
             var overdueCancelUrl = $"{_frontendBaseUrl}/?paymentFlow=overdue&paymentCancelled=1&bookingId={booking.Id}";
             var link = await _paymentGateway.CreatePaymentLinkAsync(orderCode, (int)amount, $"Qua han {booking.BookingCode}", overdueReturnUrl, overdueCancelUrl);
             payment.PaymentLink = link.CheckoutUrl; payment.GatewayTxnId = link.PaymentLinkId;
+            payment.WebhookPayload = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                link.QrCode,
+                link.AccountNumber,
+                link.AccountName,
+                link.Bin
+            });
             await _context.SaveChangesAsync();
             return ApiResponse<CreateBookingResponse>.SuccessResponse(new() {
                 BookingId = bookingId, BookingCode = booking.BookingCode, Amount = amount, OrderCode = orderCode,
