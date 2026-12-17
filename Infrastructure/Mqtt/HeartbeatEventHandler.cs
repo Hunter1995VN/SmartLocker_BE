@@ -62,15 +62,22 @@ public sealed class HeartbeatEventHandler(ISmartLockerDbContext db, ILockerNotif
             (b.Status == BookingStatus.PENDING_PAYMENT || b.Status == BookingStatus.CONFIRMED || b.Status == BookingStatus.STORED))
             .Select(b => b.LockerId!.Value).ToListAsync(ct);
         var snapshotsChanged = false;
+        var leftOpenReleased = false;
         foreach (var group in mapped.GroupBy(l => l.Size))
         {
             // This firmware identifies one physical bay per size; never choose among duplicates.
             if (group.Count() != 1 || !doors.TryGetValue(group.Key, out var state)) continue;
             var locker = group.Single();
-            if (activeLockerIds.Contains(locker.Id) || locker.BusinessStatus != LockerBusinessStatus.AVAILABLE || locker.DoorState == state) continue;
+            // Ô bị khóa vì "cửa để mở" vẫn nhận ảnh chụp trạng thái, để không kẹt mãi khi lỡ mất sự kiện đóng cửa.
+            var leftOpenBlock = Infrastructure.Services.DoorLeftOpenService.IsLeftOpenBlock(locker);
+            if (activeLockerIds.Contains(locker.Id) || (locker.BusinessStatus != LockerBusinessStatus.AVAILABLE && !leftOpenBlock)
+                || locker.DoorState == state) continue;
             locker.DoorState = state;
             locker.UpdatedAt = now;
             snapshotsChanged = true;
+            if (state == "CLOSED"
+                && await Infrastructure.Services.DoorLeftOpenService.ReleaseOnDoorClosedAsync(db, locker, false, now, "heartbeat", ct))
+                leftOpenReleased = true;
             try
             {
                 await notifications.NotifyDoorStatusChangedAsync(locker.StationId, locker.Id, locker.LockerCode, state, new DateTimeOffset(now));
@@ -83,6 +90,11 @@ public sealed class HeartbeatEventHandler(ISmartLockerDbContext db, ILockerNotif
         await db.SaveChangesAsync(ct);
         if (changed || snapshotsChanged || locationChanged)
             await notifications.NotifyStationStatusChangedAsync(device.StationId, "ONLINE", new DateTimeOffset(now));
+        if (leftOpenReleased)
+        {
+            try { await notifications.NotifyOpsNotificationsChangedAsync(ct); }
+            catch (Exception ex) { logger?.LogWarning(ex, "Failed to broadcast door-left-open release."); }
+        }
         if (changed)
             await notifications.NotifyOpsNotificationsChangedAsync(ct);
     }
