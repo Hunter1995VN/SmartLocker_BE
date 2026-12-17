@@ -24,7 +24,7 @@ public sealed class DoorLeftOpenService(
     public const string LockerNotePrefix = "Door left open: ";
     public const string AuditAction = "DOOR_LEFT_OPEN";
     public const string AuditReleaseAction = "DOOR_LEFT_OPEN_RELEASED";
-    public static readonly TimeSpan DefaultThreshold = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan DefaultThreshold = TimeSpan.FromMinutes(3);
 
     private enum Kind { Pickup, Deposit, TempOpen, Idle }
 
