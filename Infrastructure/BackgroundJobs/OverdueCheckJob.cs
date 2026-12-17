@@ -39,6 +39,9 @@ public class OverdueCheckJob : BackgroundService
                 // Đơn trả đồ thất lạc (LFR-) có hạn nhận riêng, không tính quá hạn/nhắc gia hạn.
                 && !b.BookingCode.StartsWith("LFR-"))
             .ToListAsync(stoppingToken);
+        // Khách đã quét lấy đồ và cửa đang mở: đồ đã được lấy, không tính quá hạn / không nhắc hết giờ
+        // (DoorLeftOpenJob sẽ hoàn tất đơn và báo nhân viên).
+        storedBookings = storedBookings.Where(b => !Infrastructure.Services.DoorLeftOpenService.IsPickedUpWithDoorOpen(b)).ToList();
 
                 var now = DateTime.UtcNow;
                 var newlyOverdue = new List<Domain.Entities.Booking>();
