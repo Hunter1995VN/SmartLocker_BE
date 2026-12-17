@@ -8,7 +8,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
-/// Mỗi 30 giây: tìm ô tủ để mở cửa quá ngưỡng (DoorAlert:OpenMinutes, mặc định 5 phút) và báo cho nhân viên.
+/// Mỗi 30 giây: tìm ô tủ để mở cửa quá ngưỡng (DoorAlert:OpenMinutes, mặc định 3 phút) và báo cho nhân viên.
 /// </summary>
 public class DoorLeftOpenJob(IServiceScopeFactory scopeFactory, IConfiguration configuration, ILogger<DoorLeftOpenJob> logger)
     : BackgroundService
