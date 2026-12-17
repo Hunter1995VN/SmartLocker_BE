@@ -130,6 +130,16 @@ public sealed class DoorEventHandler(
             }
         }
 
+        // Cửa đã đóng: đóng sự cố "cửa để mở" của ô và mở lại ô nếu ô bị khóa vì lý do đó.
+        var leftOpenChanged = false;
+        if (message.DoorState == "CLOSED")
+        {
+            var stillHeld = activeBooking != null
+                && (activeBooking.Status == BookingStatus.CONFIRMED || activeBooking.Status == BookingStatus.STORED);
+            leftOpenChanged = await Infrastructure.Services.DoorLeftOpenService.ReleaseOnDoorClosedAsync(
+                db, locker, stillHeld, DateTime.UtcNow, "door-event", ct);
+        }
+
         await db.SaveChangesAsync(ct);
 
         logger.LogInformation("MQTT door updated: locker {LockerCode} ({LockerId}) -> {DoorState}; event {EventId}",
@@ -195,6 +205,11 @@ public sealed class DoorEventHandler(
             if (transitionedBookingUserId != Guid.Empty)
             {
                 await notificationService.NotifyUserNotificationsChangedAsync(transitionedBookingUserId, ct);
+            }
+            if (leftOpenChanged)
+            {
+                await notificationService.NotifyLockerStatusChangedAsync(locker.StationId, locker.Id);
+                await notificationService.NotifyOpsNotificationsChangedAsync(ct);
             }
         }
         catch (Exception ex)

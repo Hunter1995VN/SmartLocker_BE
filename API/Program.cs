@@ -159,6 +159,7 @@ builder.Services.AddScoped<IAdminRefundService, AdminRefundService>();
 builder.Services.AddScoped<ICustomerRefundService, CustomerRefundService>();
 builder.Services.AddScoped<ILostItemWorkflowService, LostItemWorkflowService>();
 builder.Services.AddScoped<IKioskTempOpenService, KioskTempOpenService>();
+builder.Services.AddScoped<IDoorLeftOpenService, DoorLeftOpenService>();
 builder.Services.AddScoped<IPaymentService, PaymentService>();
 
 // === Background Jobs (Nhiệm) ===
@@ -168,6 +169,7 @@ if (builder.Configuration.GetValue("BackgroundJobs:Enabled", true))
     builder.Services.AddHostedService<NoShowJob>();
     builder.Services.AddHostedService<OverdueCheckJob>();
     builder.Services.AddHostedService<LostItemReturnJob>();
+    builder.Services.AddHostedService<DoorLeftOpenJob>();
 }
 
 // === SignalR & Realtime Locker Notifications ===
