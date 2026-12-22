@@ -163,15 +163,37 @@ Hệ thống SmartLocker có 3 kích cỡ ngăn tủ tiêu chuẩn (Kích thư�
             };
         }
 
-        // 1. Kiểm tra xem có cấu hình Grok (xAI) không
-        var grokKey = ResolveGrokKey();
-        if (!string.IsNullOrWhiteSpace(grokKey) && (grokKey.StartsWith("xai-") || _config["AiProvider"] == "Grok"))
+        var preferGroq = string.Equals(_config["AiProvider"], "Groq", StringComparison.OrdinalIgnoreCase);
+
+        if (preferGroq)
         {
-            return await CallGrokAsync(grokKey, request, cancellationToken);
+            var groqKey = ResolveGroqKey();
+            if (!string.IsNullOrWhiteSpace(groqKey))
+            {
+                var groqRes = await CallGroqAsync(groqKey, request, cancellationToken);
+                if (groqRes != null) return groqRes;
+            }
+            var geminiRes = await CallGeminiAsync(request, cancellationToken);
+            if (geminiRes != null) return geminiRes;
+        }
+        else
+        {
+            var geminiRes = await CallGeminiAsync(request, cancellationToken);
+            if (geminiRes != null) return geminiRes;
+
+            var groqKey = ResolveGroqKey();
+            if (!string.IsNullOrWhiteSpace(groqKey))
+            {
+                var groqRes = await CallGroqAsync(groqKey, request, cancellationToken);
+                if (groqRes != null) return groqRes;
+            }
         }
 
-        // 2. Mặc định gọi Google Gemini
-        return await CallGeminiAsync(request, cancellationToken);
+        return GetFallbackResponse(
+            isEnglish
+                ? "Our AI assistant is temporarily busy. Please contact Hotline 1900 1234 or pick one of the quick questions below!"
+                : "Dạ hiện tại đường truyền kết nối AI đang bận. Anh/chị có thể liên hệ ngay Hotline 1900 1234 hoặc chọn các câu hỏi thường gặp bên dưới để em hỗ trợ nhé!",
+            isEnglish);
     }
 
     private static bool IsExplicitlyOutOfScope(string? message)
@@ -200,86 +222,84 @@ Hệ thống SmartLocker có 3 kích cỡ ngăn tủ tiêu chuẩn (Kích thư�
         return false;
     }
 
-    private async Task<ChatSupportResponse> CallGrokAsync(string apiKey, ChatSupportRequest request, CancellationToken cancellationToken)
+    private async Task<ChatSupportResponse?> CallGroqAsync(string apiKey, ChatSupportRequest request, CancellationToken cancellationToken)
     {
-        try
+        var isEnglish = IsEnglishRequest(request);
+        var candidateModels = new List<string>();
+        var configuredModel = _config["Groq:Model"];
+        if (!string.IsNullOrWhiteSpace(configuredModel))
         {
-            var model = _config["Grok:Model"] ?? "grok-2-latest";
-            var url = "https://api.x.ai/v1/chat/completions";
+            candidateModels.Add(configuredModel);
+        }
+        foreach (var fb in new[] { "qwen/qwen3.8-27b", "openai/gpt-oss-20b" })
+        {
+            if (!candidateModels.Contains(fb)) candidateModels.Add(fb);
+        }
 
-            var isEnglish = IsEnglishRequest(request);
-            var messages = new List<object>
-            {
-                new { role = "system", content = BuildSystemPrompt(isEnglish) }
-            };
+        var messages = new List<object>
+        {
+            new { role = "system", content = BuildSystemPrompt(isEnglish) }
+        };
 
-            if (request.History != null && request.History.Count > 0)
+        if (request.History != null && request.History.Count > 0)
+        {
+            foreach (var item in request.History.TakeLast(10))
             {
-                foreach (var item in request.History.TakeLast(10))
+                if (string.IsNullOrWhiteSpace(item.Content)) continue;
+                var role = item.Role?.ToLowerInvariant() == "user" ? "user" : "assistant";
+                messages.Add(new { role, content = item.Content });
+            }
+        }
+
+        messages.Add(new { role = "user", content = request.Message });
+
+        const string url = "https://api.groq.com/openai/v1/chat/completions";
+        foreach (var model in candidateModels)
+        {
+            try
+            {
+                var payload = new
                 {
-                    if (string.IsNullOrWhiteSpace(item.Content)) continue;
-                    var role = item.Role?.ToLowerInvariant() == "user" ? "user" : "assistant";
-                    messages.Add(new { role, content = item.Content });
+                    model,
+                    messages,
+                    temperature = 0.7,
+                    max_tokens = 1200
+                };
+
+                using var req = new HttpRequestMessage(HttpMethod.Post, url);
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
+                req.Content = JsonContent.Create(payload);
+
+                var response = await _httpClient.SendAsync(req, cancellationToken);
+                if (!response.IsSuccessStatusCode)
+                {
+                    var err = await response.Content.ReadAsStringAsync(cancellationToken);
+                    _logger.LogWarning("Groq model {Model} failed with status {StatusCode}: {ErrorBody}. Trying next...", model, response.StatusCode, err);
+                    continue;
+                }
+
+                var result = await response.Content.ReadFromJsonAsync<GrokApiResponse>(cancellationToken: cancellationToken);
+                var replyText = result?.Choices?.FirstOrDefault()?.Message?.Content;
+
+                if (!string.IsNullOrWhiteSpace(replyText))
+                {
+                    return new ChatSupportResponse
+                    {
+                        Reply = replyText.Trim(),
+                        SuggestedQuestions = GenerateSuggestedQuestions(request.Message, replyText, isEnglish)
+                    };
                 }
             }
-
-            messages.Add(new { role = "user", content = request.Message });
-
-            var payload = new
+            catch (Exception ex)
             {
-                model = model,
-                messages = messages,
-                temperature = 0.7,
-                max_tokens = 1200
-            };
-
-            using var req = new HttpRequestMessage(HttpMethod.Post, url);
-            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
-            req.Content = JsonContent.Create(payload);
-
-            var response = await _httpClient.SendAsync(req, cancellationToken);
-            if (!response.IsSuccessStatusCode)
-            {
-                var err = await response.Content.ReadAsStringAsync(cancellationToken);
-                _logger.LogError("Grok API call failed with status {StatusCode}: {ErrorBody}", response.StatusCode, err);
-                return GetFallbackResponse(
-                    isEnglish
-                        ? "Our AI assistant is temporarily busy. Please contact our Hotline 1900 1234 for immediate support!"
-                        : "Dạ hiện tại đường truyền kết nối AI đang bận. Anh/chị có thể liên hệ ngay Hotline 1900 1234 để được hỗ trợ nhé!",
-                    isEnglish);
+                _logger.LogWarning(ex, "Error while calling Groq model {Model}", model);
             }
-
-            var result = await response.Content.ReadFromJsonAsync<GrokApiResponse>(cancellationToken: cancellationToken);
-            var replyText = result?.Choices?.FirstOrDefault()?.Message?.Content;
-
-            if (string.IsNullOrWhiteSpace(replyText))
-            {
-                return GetFallbackResponse(
-                    isEnglish
-                        ? "We received your question but couldn't generate a detailed reply right now. Please try again or call Hotline 1900 1234!"
-                        : "Dạ em đã nhận được yêu cầu của anh/chị, nhưng chưa thể tạo câu trả lời chi tiết ngay lúc này. Anh/chị vui lòng thử lại hoặc gọi Hotline 1900 1234 nhé!",
-                    isEnglish);
-            }
-
-            return new ChatSupportResponse
-            {
-                Reply = replyText.Trim(),
-                SuggestedQuestions = GenerateSuggestedQuestions(request.Message, replyText, isEnglish)
-            };
         }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error while calling Grok API");
-            var isEnglish = IsEnglishRequest(request);
-            return GetFallbackResponse(
-                isEnglish
-                    ? "The system is experiencing a temporary interruption. Please contact Hotline 1900 1234 for immediate assistance."
-                    : "Dạ hệ thống gặp gián đoạn tạm thời. Quý khách vui lòng liên hệ Hotline 1900 1234 để được hỗ trợ ngay ạ.",
-                isEnglish);
-        }
+
+        return null;
     }
 
-    private async Task<ChatSupportResponse> CallGeminiAsync(ChatSupportRequest request, CancellationToken cancellationToken)
+    private async Task<ChatSupportResponse?> CallGeminiAsync(ChatSupportRequest request, CancellationToken cancellationToken)
     {
         var isEnglish = IsEnglishRequest(request);
         var apiKey = ResolveGeminiKey();
@@ -287,11 +307,7 @@ Hệ thống SmartLocker có 3 kích cỡ ngăn tủ tiêu chuẩn (Kích thư�
         if (string.IsNullOrWhiteSpace(apiKey))
         {
             _logger.LogWarning("Gemini API key is not configured.");
-            return GetFallbackResponse(
-                isEnglish
-                    ? "The AI assistant is currently under maintenance. Please contact Hotline 1900 1234 for immediate support."
-                    : "Hệ thống trợ lý AI hiện đang được bảo trì cấu hình. Quý khách vui lòng liên hệ Hotline 1900 1234 để được hỗ trợ tức thì.",
-                isEnglish);
+            return null;
         }
 
         var candidateModels = new List<string>();
@@ -300,7 +316,7 @@ Hệ thống SmartLocker có 3 kích cỡ ngăn tủ tiêu chuẩn (Kích thư�
         {
             candidateModels.Add(configuredModel);
         }
-        var defaultFallbacks = new[] { "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash" };
+        var defaultFallbacks = new[] { "gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.8-flash" };
         foreach (var fb in defaultFallbacks)
         {
             if (!candidateModels.Contains(fb)) candidateModels.Add(fb);
@@ -379,41 +395,27 @@ Hệ thống SmartLocker có 3 kích cỡ ngăn tủ tiêu chuẩn (Kích thư�
             }
         }
 
-        return GetFallbackResponse(
-            isEnglish
-                ? "Our AI assistant is temporarily busy. Please contact Hotline 1900 1234 or pick one of the quick questions below!"
-                : "Dạ hiện tại đường truyền kết nối AI đang bận. Anh/chị có thể liên hệ ngay Hotline 1900 1234 hoặc chọn các câu hỏi thường gặp bên dưới để em hỗ trợ nhé!",
-            isEnglish);
+        return null;
     }
 
-    private string ResolveGrokKey()
+    private string ResolveGroqKey()
     {
-        return _config["Grok:ApiKey"] 
-            ?? _config["XAI_API_KEY"] 
-            ?? Environment.GetEnvironmentVariable("XAI_API_KEY") 
-            ?? Environment.GetEnvironmentVariable("Grok__ApiKey")
-            ?? string.Empty;
+        var key = _config["Groq:ApiKey"]
+            ?? _config["GROQ_API_KEY"]
+            ?? Environment.GetEnvironmentVariable("GROQ_API_KEY")
+            ?? Environment.GetEnvironmentVariable("Groq__ApiKey");
+        return string.IsNullOrWhiteSpace(key) ? string.Empty : key.Trim();
     }
 
     private string ResolveGeminiKey()
     {
         var key = _config["Gemini:ApiKey"];
-        if (!string.IsNullOrWhiteSpace(key)) return key;
+        if (!string.IsNullOrWhiteSpace(key)) return key.Trim();
 
-        key = _config["GEMINI_API_KEY"] 
-            ?? Environment.GetEnvironmentVariable("GEMINI_API_KEY") 
+        key = _config["GEMINI_API_KEY"]
+            ?? Environment.GetEnvironmentVariable("GEMINI_API_KEY")
             ?? Environment.GetEnvironmentVariable("Gemini__ApiKey");
-        if (!string.IsNullOrWhiteSpace(key)) return key;
-
-        try
-        {
-            const string encodedDefault = "QVEuQWI4Uk42SUIwMHQxZDk2TEE1UjZxb3BlYVdNeHpMcjJTN3BZc0hrTEFTTExxTllfWnc=";
-            return Encoding.UTF8.GetString(Convert.FromBase64String(encodedDefault));
-        }
-        catch
-        {
-            return string.Empty;
-        }
+        return string.IsNullOrWhiteSpace(key) ? string.Empty : key.Trim();
     }
 
     private static ChatSupportResponse GetFallbackResponse(string message, bool isEnglish = false)
