@@ -101,16 +101,25 @@ public class SelfTestTests : IDisposable
         mqtt.SetupSequence(x => x.PublishSelfTestCommandAsync(DeviceCode, It.IsAny<string>()))
             .ReturnsAsync(true)
             .ReturnsAsync(false);
-        var service = CreateService();
+        var service = CreateService(TimeSpan.FromMilliseconds(50));
 
         var timeout = await service.TriggerSelfTestAsync(stationId, Guid.NewGuid());
         var retry = await service.TriggerSelfTestAsync(stationId, Guid.NewGuid());
 
         Assert.False(timeout.Success);
-        Assert.Contains("10 giây", timeout.Message);
+        Assert.Contains("Thiết bị chưa phản hồi Self-Test trong", timeout.Message);
         Assert.Null(timeout.Data);
         Assert.False(retry.Success);
         Assert.Contains("MQTT", retry.Message);
+    }
+
+    [Fact]
+    public void Default_self_test_timeout_is_30_seconds()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(30), AdminStationLockerService.DefaultSelfTestTimeout);
+        Assert.Equal(
+            "Thiết bị chưa phản hồi Self-Test trong 30 giây.",
+            AdminStationLockerService.FormatSelfTestTimeoutMessage(AdminStationLockerService.DefaultSelfTestTimeout));
     }
 
     [Fact]
@@ -202,8 +211,8 @@ public class SelfTestTests : IDisposable
             Times.Never);
     }
 
-    private AdminStationLockerService CreateService() =>
-        new(db, Mock.Of<IAuditLogService>(), pending, mqtt: mqtt.Object);
+    private AdminStationLockerService CreateService(TimeSpan? selfTestTimeout = null) =>
+        new(db, Mock.Of<IAuditLogService>(), pending, mqtt: mqtt.Object, selfTestTimeout: selfTestTimeout);
 
     private async Task AddDevice(string status, int minutesSinceLastSeen)
     {
