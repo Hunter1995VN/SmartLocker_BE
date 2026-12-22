@@ -11,24 +11,32 @@ using Microsoft.EntityFrameworkCore;
 
 public class AdminStationLockerService : IAdminStationLockerService
 {
+    public static readonly TimeSpan DefaultSelfTestTimeout = TimeSpan.FromSeconds(30);
+
     private readonly ISmartLockerDbContext _db;
     private readonly IAuditLogService _auditLog;
     private readonly ILockerNotificationService? _notifications;
     private readonly IMqttPublishService? _mqtt;
     private readonly PendingSelfTests _pendingSelfTests;
+    private readonly TimeSpan _selfTestTimeout;
 
     public AdminStationLockerService(
         ISmartLockerDbContext db,
         IAuditLogService auditLog,
         PendingSelfTests pendingSelfTests,
         ILockerNotificationService? notifications = null,
-        IMqttPublishService? mqtt = null)
+        IMqttPublishService? mqtt = null,
+        TimeSpan? selfTestTimeout = null)
     {
+        if (selfTestTimeout is { } timeout && timeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(selfTestTimeout), "Self-test timeout must be positive.");
+
         _db = db;
         _auditLog = auditLog;
         _pendingSelfTests = pendingSelfTests;
         _notifications = notifications;
         _mqtt = mqtt;
+        _selfTestTimeout = selfTestTimeout ?? DefaultSelfTestTimeout;
     }
 
     public async Task<ApiResponse<List<StationAdminDetailDto>>> GetStationsAsync(string? search)
@@ -616,7 +624,7 @@ public class AdminStationLockerService : IAdminStationLockerService
                 stationId.ToString(),
                 $"Kích hoạt Self-Test cho thiết bị '{deviceCode}' tại trạm '{station.Name}'.");
 
-            var diagnostics = await response.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            var diagnostics = await response.WaitAsync(_selfTestTimeout, ct);
             return ApiResponse<DeviceControlResultDto>.SuccessResponse(new DeviceControlResultDto
             {
                 DeviceCode = deviceCode,
@@ -628,12 +636,18 @@ public class AdminStationLockerService : IAdminStationLockerService
         }
         catch (TimeoutException)
         {
-            return ApiResponse<DeviceControlResultDto>.ErrorResponse("Thiết bị chưa phản hồi Self-Test trong 10 giây.");
+            return ApiResponse<DeviceControlResultDto>.ErrorResponse(FormatSelfTestTimeoutMessage(_selfTestTimeout));
         }
         finally
         {
             _pendingSelfTests.Remove(deviceCode);
         }
+    }
+
+    public static string FormatSelfTestTimeoutMessage(TimeSpan timeout)
+    {
+        var seconds = Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds));
+        return $"Thiết bị chưa phản hồi Self-Test trong {seconds} giây.";
     }
 
     private static bool IsDeviceOnline(IoTDevice device, DateTime now) =>
