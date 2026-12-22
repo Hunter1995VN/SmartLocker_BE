@@ -24,7 +24,8 @@ public sealed class DoorLeftOpenService(
     public const string LockerNotePrefix = "Door left open: ";
     public const string AuditAction = "DOOR_LEFT_OPEN";
     public const string AuditReleaseAction = "DOOR_LEFT_OPEN_RELEASED";
-    public static readonly TimeSpan DefaultThreshold = TimeSpan.FromMinutes(3);
+    public static readonly TimeSpan DefaultThreshold = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan ClockSkewTolerance = TimeSpan.FromSeconds(30);
 
     private enum Kind { Pickup, Deposit, TempOpen, Idle }
 
@@ -41,13 +42,14 @@ public sealed class DoorLeftOpenService(
         && booking.Locker != null
         && booking.Locker.DoorState == "OPEN"
         && booking.Locker.LastDoorEventAt != null
-        && booking.Locker.LastDoorEventAt >= booking.CheckedOutAt;
+        && booking.Locker.LastDoorEventAt >= booking.CheckedOutAt.Value.Add(-ClockSkewTolerance);
 
     public async Task<int> ScanAsync(DateTime nowUtc, TimeSpan threshold, CancellationToken ct = default)
     {
-        if (threshold < TimeSpan.FromMinutes(1)) threshold = TimeSpan.FromMinutes(1);
+        if (threshold < TimeSpan.FromSeconds(5)) threshold = TimeSpan.FromSeconds(5);
         var cutoff = nowUtc - threshold;
-        var minutes = (int)Math.Round(threshold.TotalMinutes);
+        var durationVi = FormatDurationVi(threshold);
+        var durationEn = FormatDurationEn(threshold);
 
         var openLockers = await db.Lockers
             .Include(l => l.Station)
@@ -160,7 +162,7 @@ public sealed class DoorLeftOpenService(
                 Type = IncidentType.OTHER,
                 Severity = kind is Kind.Deposit or Kind.TempOpen ? "HIGH" : "MEDIUM",
                 Status = IncidentStatus.OPEN,
-                Description = Describe(kind, locker.LockerCode, bookingCode, minutes),
+                Description = Describe(kind, locker.LockerCode, bookingCode, durationVi),
                 CreatedAt = nowUtc
             });
             db.AuditLogs.Add(new AuditLog
@@ -182,7 +184,7 @@ public sealed class DoorLeftOpenService(
 
             if (alerts != null && active != null && kind != Kind.Idle)
             {
-                try { await NotifyCustomerAsync(kind, active, locker.LockerCode, stationName, minutes, ct); }
+                try { await NotifyCustomerAsync(kind, active, locker.LockerCode, stationName, durationVi, durationEn, ct); }
                 catch (Exception ex) { logger.LogWarning(ex, "Failed to notify customer about door left open for {BookingCode}.", bookingCode); }
             }
 
@@ -242,38 +244,54 @@ public sealed class DoorLeftOpenService(
         return true;
     }
 
-    private static string Describe(Kind kind, string lockerCode, string bookingCode, int minutes) => kind switch
+    private static string FormatDurationVi(TimeSpan threshold)
     {
-        Kind.Pickup => $"Cửa ô {lockerCode} để mở hơn {minutes} phút sau khi khách lấy đồ (đơn {bookingCode}). "
+        var totalSeconds = Math.Max(1, (int)Math.Round(threshold.TotalSeconds));
+        return totalSeconds >= 60 && totalSeconds % 60 == 0
+            ? $"{totalSeconds / 60} phút"
+            : $"{totalSeconds} giây";
+    }
+
+    private static string FormatDurationEn(TimeSpan threshold)
+    {
+        var totalSeconds = Math.Max(1, (int)Math.Round(threshold.TotalSeconds));
+        return totalSeconds >= 60 && totalSeconds % 60 == 0
+            ? $"{totalSeconds / 60} minutes"
+            : $"{totalSeconds} seconds";
+    }
+
+    private static string Describe(Kind kind, string lockerCode, string bookingCode, string durationVi) => kind switch
+    {
+        Kind.Pickup => $"Cửa ô {lockerCode} để mở hơn {durationVi} sau khi khách lấy đồ (đơn {bookingCode}). "
             + "Hệ thống đã hoàn tất đơn, ngừng tính phí và khóa ô. Nhân viên kiểm tra tủ trống rồi đóng cửa; ô sẽ tự mở lại cho thuê.",
-        Kind.Deposit => $"Cửa ô {lockerCode} để mở hơn {minutes} phút khi khách đang gửi đồ (đơn {bookingCode}). "
+        Kind.Deposit => $"Cửa ô {lockerCode} để mở hơn {durationVi} khi khách đang gửi đồ (đơn {bookingCode}). "
             + "Đơn giữ nguyên. Nhân viên kiểm tra hành lý trong tủ và đóng cửa.",
-        Kind.TempOpen => $"Cửa ô {lockerCode} để mở hơn {minutes} phút sau khi khách mở tạm (đơn {bookingCode}). "
+        Kind.TempOpen => $"Cửa ô {lockerCode} để mở hơn {durationVi} sau khi khách mở tạm (đơn {bookingCode}). "
             + "Hành lý vẫn trong tủ, nhân viên cần đóng cửa.",
-        _ => $"Ô tủ {lockerCode} đang để mở cửa hơn {minutes} phút. Nhân viên kiểm tra và đóng cửa."
+        _ => $"Ô tủ {lockerCode} đang để mở cửa hơn {durationVi}. Nhân viên kiểm tra và đóng cửa."
     };
 
-    private Task NotifyCustomerAsync(Kind kind, Booking booking, string lockerCode, string stationName, int minutes, CancellationToken ct)
+    private Task NotifyCustomerAsync(Kind kind, Booking booking, string lockerCode, string stationName, string durationVi, string durationEn, CancellationToken ct)
     {
         string titleVi, bodyVi, titleEn, bodyEn;
         if (kind == Kind.Pickup)
         {
             titleVi = $"Cửa ô tủ {lockerCode} chưa được đóng – đơn {booking.BookingCode} đã hoàn tất";
-            bodyVi = $"Bạn đã lấy hành lý tại {stationName} nhưng cửa ô tủ {lockerCode} vẫn mở sau {minutes} phút. "
+            bodyVi = $"Bạn đã lấy hành lý tại {stationName} nhưng cửa ô tủ {lockerCode} vẫn mở sau {durationVi}. "
                 + $"Hệ thống đã hoàn tất đơn {booking.BookingCode}, bạn không bị tính thêm phí. Nhân viên sẽ đến đóng cửa. "
                 + "Nếu còn quên đồ trong tủ, hãy gửi yêu cầu tìm đồ thất lạc trong trang chi tiết đơn.";
             titleEn = $"Locker {lockerCode} was left open – booking #{booking.BookingCode} completed";
-            bodyEn = $"You collected your luggage at {stationName} but locker {lockerCode} was still open after {minutes} minutes. "
+            bodyEn = $"You collected your luggage at {stationName} but locker {lockerCode} was still open after {durationEn}. "
                 + $"Booking #{booking.BookingCode} is now completed and no extra fee applies. Our staff will close the door. "
                 + "If you left something inside, please submit a lost item request from your booking details.";
         }
         else
         {
             titleVi = $"Vui lòng đóng cửa ô tủ {lockerCode}";
-            bodyVi = $"Cửa ô tủ {lockerCode} tại {stationName} đang mở hơn {minutes} phút, hành lý của bạn chưa được bảo vệ. "
+            bodyVi = $"Cửa ô tủ {lockerCode} tại {stationName} đang mở hơn {durationVi}, hành lý của bạn chưa được bảo vệ. "
                 + "Hãy quay lại đóng chặt cửa. Nhân viên đã được thông báo.";
             titleEn = $"Please close locker {lockerCode}";
-            bodyEn = $"Locker {lockerCode} at {stationName} has been open for more than {minutes} minutes and your luggage is not secured. "
+            bodyEn = $"Locker {lockerCode} at {stationName} has been open for more than {durationEn} and your luggage is not secured. "
                 + "Please go back and close the door firmly. Our staff have been notified.";
         }
         return alerts!.NotifyUserAsync(booking.UserId, UserAlertCategory.Security, "INCIDENT_ALERT",

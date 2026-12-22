@@ -8,19 +8,26 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
-/// Mỗi 30 giây: tìm ô tủ để mở cửa quá ngưỡng (DoorAlert:OpenMinutes, mặc định 3 phút) và báo cho nhân viên.
+/// Mỗi 10 giây: tìm ô tủ để mở cửa quá ngưỡng (DoorAlert:OpenSeconds, mặc định 30 giây) và báo cho nhân viên + khách hàng.
 /// </summary>
 public class DoorLeftOpenJob(IServiceScopeFactory scopeFactory, IConfiguration configuration, ILogger<DoorLeftOpenJob> logger)
     : BackgroundService
 {
-    private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan Interval = TimeSpan.FromSeconds(10);
 
     public TimeSpan Threshold
     {
         get
         {
-            var minutes = configuration.GetValue<int?>("DoorAlert:OpenMinutes") ?? (int)DoorLeftOpenService.DefaultThreshold.TotalMinutes;
-            return TimeSpan.FromMinutes(Math.Clamp(minutes, 1, 60));
+            var seconds = configuration.GetValue<int?>("DoorAlert:OpenSeconds");
+            if (seconds.HasValue)
+                return TimeSpan.FromSeconds(Math.Clamp(seconds.Value, 10, 3600));
+
+            var minutes = configuration.GetValue<int?>("DoorAlert:OpenMinutes");
+            if (minutes.HasValue)
+                return TimeSpan.FromMinutes(Math.Clamp(minutes.Value, 1, 60));
+
+            return DoorLeftOpenService.DefaultThreshold;
         }
     }
 
@@ -33,7 +40,7 @@ public class DoorLeftOpenJob(IServiceScopeFactory scopeFactory, IConfiguration c
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await Task.Delay(TimeSpan.FromSeconds(25), stoppingToken);
+        await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
