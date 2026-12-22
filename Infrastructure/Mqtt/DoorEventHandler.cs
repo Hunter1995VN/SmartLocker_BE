@@ -84,7 +84,9 @@ public sealed class DoorEventHandler(
         {
             if (message.DoorState == "CLOSED" && previousDoorState == "OPEN")
             {
-                if (activeBooking.Status == BookingStatus.CONFIRMED && activeBooking.CheckedInAt != null && previousDoorAt >= activeBooking.CheckedInAt)
+                var clockSkewTolerance = TimeSpan.FromSeconds(30);
+                if (activeBooking.Status == BookingStatus.CONFIRMED && activeBooking.CheckedInAt != null
+                    && previousDoorAt >= activeBooking.CheckedInAt.Value.Add(-clockSkewTolerance))
                 {
                     // Luggage deposited and door shut -> Transition to STORED
                     var duration = activeBooking.EndAt - activeBooking.StartAt;
@@ -106,7 +108,8 @@ public sealed class DoorEventHandler(
                         logger.LogInformation("Booking {BookingCode} transitioned to STORED upon door close.", activeBooking.BookingCode);
                     }
                 }
-                else if (activeBooking.Status == BookingStatus.STORED && activeBooking.CheckedOutAt != null && previousDoorAt >= activeBooking.CheckedOutAt
+                else if (activeBooking.Status == BookingStatus.STORED && activeBooking.CheckedOutAt != null
+                    && previousDoorAt >= activeBooking.CheckedOutAt.Value.Add(-clockSkewTolerance)
                     && string.IsNullOrEmpty(activeBooking.ManualConfirmPhotoUrl))
                 {
                     // Luggage retrieved and door shut -> Transition to COMPLETED & free locker

@@ -25,6 +25,7 @@ public sealed class DoorLeftOpenService(
     public const string AuditAction = "DOOR_LEFT_OPEN";
     public const string AuditReleaseAction = "DOOR_LEFT_OPEN_RELEASED";
     public static readonly TimeSpan DefaultThreshold = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan ClockSkewTolerance = TimeSpan.FromSeconds(30);
 
     private enum Kind { Pickup, Deposit, TempOpen, Idle }
 
@@ -41,7 +42,7 @@ public sealed class DoorLeftOpenService(
         && booking.Locker != null
         && booking.Locker.DoorState == "OPEN"
         && booking.Locker.LastDoorEventAt != null
-        && booking.Locker.LastDoorEventAt >= booking.CheckedOutAt;
+        && booking.Locker.LastDoorEventAt >= booking.CheckedOutAt.Value.Add(-ClockSkewTolerance);
 
     public async Task<int> ScanAsync(DateTime nowUtc, TimeSpan threshold, CancellationToken ct = default)
     {
